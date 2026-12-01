@@ -51,6 +51,7 @@ func RunInteractive(opts Options) error {
 	helloResp, err := rc.Hello(protocol.HelloReq{
 		Size:        sz,
 		Term:        os.Getenv("TERM"),
+		TermProgram: os.Getenv("TERM_PROGRAM"),
 		ColorTerm:   os.Getenv("COLORTERM"),
 		ReplayLines: opts.ReplayLines,
 		Interactive: true,
@@ -248,8 +249,11 @@ func RunInteractive(opts Options) error {
 			inSwitcher.Store(true)
 			startStdinReader()
 			rc.SetSuppressOutput(true)
+			clearKittyAlt := false
 			if hasSession {
-				_ = rc.Pause(true)
+				if pResp, pErr := rc.PauseWithResp(true); pErr == nil {
+					clearKittyAlt = pResp.HasKittyGraphics
+				}
 			}
 
 			// Drain stale switcher resize notifications before opening.
@@ -365,6 +369,7 @@ func RunInteractive(opts Options) error {
 				AllowCancel:      sopt.allowCancel && hasSession,
 				PreferCreate:     sopt.preferCreate,
 				ExitOnEsc:        sopt.exitOnEsc,
+				ClearKittyAlt:    clearKittyAlt,
 				InputCh:          switcherInputCh,
 				ResizeCh:         switcherResizeCh,
 				RefreshCh:        switcherRefreshCh,

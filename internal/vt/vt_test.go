@@ -242,7 +242,7 @@ func TestDetachedQueryResponder(t *testing.T) {
 		"\x1b[?2004;1$y",
 		"\x1b[?3u",
 		"\x1b]11;rgb:1a1a/1b1b/2626\x1b\\",
-		"\x1b[?62;22c",
+		"\x1b[?62;4;22c",
 	}
 	if len(replies) != len(want) {
 		t.Fatalf("got %d replies %q, want %d %q", len(replies), replies, len(want), want)

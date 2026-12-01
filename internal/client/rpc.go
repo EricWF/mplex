@@ -373,12 +373,17 @@ func (rc *RPCConn) Detach(clientID, sessionID string) error {
 }
 
 func (rc *RPCConn) Pause(paused bool) error {
+	_, err := rc.PauseWithResp(paused)
+	return err
+}
+
+func (rc *RPCConn) PauseWithResp(paused bool) (protocol.PauseResp, error) {
 	var resp protocol.PauseResp
 	err := rc.call(protocol.MsgPauseReq, protocol.PauseReq{Paused: paused}, protocol.MsgPauseResp, &resp)
 	if err == nil && resp.Error != "" {
 		err = errors.New(resp.Error)
 	}
-	return err
+	return resp, err
 }
 
 func (rc *RPCConn) Restore(req protocol.RestoreReq) (protocol.RestoreResp, error) {

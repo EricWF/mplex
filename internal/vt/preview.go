@@ -102,12 +102,14 @@ func (t *Terminal) renderPreviewLine(buf *bytes.Buffer, line Line, maxCols int) 
 			curStyle = st
 		}
 		ch := cell.Rune
-		if ch == 0 {
+		extra := cell.Extra
+		if ch == 0 || ch == kittyPlaceholderRune {
 			ch = ' '
+			extra = ""
 		}
 		buf.WriteRune(ch)
-		if cell.Extra != "" {
-			buf.WriteString(cell.Extra)
+		if extra != "" {
+			buf.WriteString(extra)
 		}
 		colUsed += w
 	}

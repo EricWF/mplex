@@ -44,6 +44,21 @@ type Terminal struct {
 	CursorStyle     int  // DECSCUSR 0..6
 	ModifyOtherKeys int  // CSI > 4 ; m
 
+	// Sixel DEC private modes
+	SixelDisplayMode   bool // ?80 DECSDM (true = scrolling disabled)
+	SixelPrivateColors bool // ?1070 private color registers
+	SixelCursorRight   bool // ?8452 leave cursor to right of graphic
+
+	// Terminal pixel dimensions (from WinSize / snooped XTWINOPS / ReportCellSize)
+	XPixel     int
+	YPixel     int
+	CellWidth  int
+	CellHeight int
+
+	// Image protocol capabilities (for detached query responses) and stored graphics state.
+	Caps     GraphicsCaps
+	Graphics *GraphicsState
+
 	// Character sets (G0/G1: 'B' = ASCII, '0' = DEC Special Graphics)
 	CharsetG0     byte
 	CharsetG1     byte
@@ -58,10 +73,11 @@ type Terminal struct {
 	Cwd       string
 
 	// Cached responses snooped from real outer terminal for detached queries
-	CachedOSC10 string
-	CachedOSC11 string
-	CachedDA1   string
-	CachedDA2   string
+	CachedOSC10     string
+	CachedOSC11     string
+	CachedDA1       string
+	CachedDA2       string
+	CachedXTVersion string
 
 	// PendingDA1 tracks whether a DA1 query (CSI 0 c / CSI c) was emitted while
 	// OnQueryReply was nil (i.e. forwarded to an attached outer terminal) and has
@@ -95,6 +111,8 @@ func New(rows, cols, maxScrollback int) *Terminal {
 		CursorVisible: true,
 		CharsetG0:     'B',
 		CharsetG1:     'B',
+		Caps:          DefaultGraphicsCaps(),
+		Graphics:      newGraphicsState(),
 	}
 	return t
 }
@@ -135,43 +153,197 @@ func (t *Terminal) Resize(rows, cols int) {
 	}
 	t.Main.ResizeReflow(rows, cols)
 	t.Alt.ResizeNoReflow(rows, cols)
+	t.pruneOrphanedAnonKittyImages()
 	t.Generation++
 }
 
+// SetPixelSize records the terminal window's pixel dimensions (XPixel x YPixel)
+// and updates derived cell pixel dimensions when positive.
+func (t *Terminal) SetPixelSize(xPixel, yPixel int) {
+	if xPixel > 0 && yPixel > 0 {
+		t.XPixel = xPixel
+		t.YPixel = yPixel
+		if t.Main.Cols > 0 {
+			if cw := xPixel / t.Main.Cols; cw > 0 {
+				t.CellWidth = cw
+			}
+		}
+		if t.Main.Rows > 0 {
+			if ch := yPixel / t.Main.Rows; ch > 0 {
+				t.CellHeight = ch
+			}
+		}
+	}
+}
+
+// ResizeWithPixels resizes both screens and records pixel dimensions.
+func (t *Terminal) ResizeWithPixels(rows, cols, xPixel, yPixel int) {
+	t.Resize(rows, cols)
+	t.SetPixelSize(xPixel, yPixel)
+}
+
+// CellWidthPx returns the estimated width of one character cell in pixels.
+func (t *Terminal) CellWidthPx() int {
+	if t.XPixel > 0 && t.Main.Cols > 0 {
+		if w := t.XPixel / t.Main.Cols; w > 0 {
+			return w
+		}
+	}
+	if t.CellWidth > 0 {
+		return t.CellWidth
+	}
+	return defaultCellWidthPx
+}
+
+// CellHeightPx returns the estimated height of one character cell in pixels.
+func (t *Terminal) CellHeightPx() int {
+	if t.YPixel > 0 && t.Main.Rows > 0 {
+		if h := t.YPixel / t.Main.Rows; h > 0 {
+			return h
+		}
+	}
+	if t.CellHeight > 0 {
+		return t.CellHeight
+	}
+	return defaultCellHeightPx
+}
+
+// WindowWidthPx returns the terminal text area width in pixels.
+func (t *Terminal) WindowWidthPx() int {
+	if t.XPixel > 0 {
+		return t.XPixel
+	}
+	return t.Main.Cols * t.CellWidthPx()
+}
+
+// WindowHeightPx returns the terminal text area height in pixels.
+func (t *Terminal) WindowHeightPx() int {
+	if t.YPixel > 0 {
+		return t.YPixel
+	}
+	return t.Main.Rows * t.CellHeightPx()
+}
+
 // SnoopClientInput passively inspects responses sent from the real outer terminal
-// to the PTY (while attached) to cache color/DA replies for future detached queries.
-// Never modifies or blocks the byte stream.
+// to the PTY (while attached) to cache color/DA/version/geometry/graphics replies
+// for future detached queries. Never modifies or blocks the byte stream.
 func (t *Terminal) SnoopClientInput(data []byte) {
 	if len(data) < 5 {
 		return
 	}
 	s := string(data)
-	// Snoop DA1 replies: \x1b[?<digits/semicolons>c
-	if idx := strings.Index(s, "\x1b[?"); idx >= 0 {
-		if da, ok := parseDA1Reply(s[idx:]); ok {
-			t.CachedDA1 = da
-			t.PendingDA1 = false
+
+	// Scan every ESC-prefixed response so back-to-back replies (e.g. Kitty OK + DA1)
+	// in a single read chunk are all captured.
+	for pos := 0; pos < len(s); {
+		esc := strings.IndexByte(s[pos:], 0x1b)
+		if esc < 0 {
+			break
 		}
+		i := pos + esc
+		if i+1 >= len(s) {
+			break
+		}
+		rem := s[i:]
+		switch rem[1] {
+		case '[':
+			if strings.HasPrefix(rem, "\x1b[?") {
+				if da, ok := parseDA1Reply(rem); ok {
+					t.CachedDA1 = da
+					t.PendingDA1 = false
+					t.Caps.Sixel = da1HasSixel(da)
+					pos = i + len(da)
+					continue
+				}
+			} else if strings.HasPrefix(rem, "\x1b[>") {
+				if da2, ok := parseDA2Reply(rem); ok {
+					t.CachedDA2 = da2
+					pos = i + len(da2)
+					continue
+				}
+			} else if kind, h, w, n, ok := parseXTWinOpsReply(rem); ok {
+				if kind == 4 && h > 0 && w > 0 {
+					t.YPixel = h
+					t.XPixel = w
+				} else if kind == 6 && h > 0 && w > 0 {
+					t.CellHeight = h
+					t.CellWidth = w
+				}
+				pos = i + n
+				continue
+			}
+
+		case ']':
+			if strings.HasPrefix(rem, "\x1b]10;") {
+				if end, termLen := findOscEndLen(rem[5:]); end > 0 {
+					val := rem[5 : 5+end]
+					if val != "?" {
+						t.CachedOSC10 = val
+					}
+					pos = i + 5 + end + termLen
+					continue
+				}
+			} else if strings.HasPrefix(rem, "\x1b]11;") {
+				if end, termLen := findOscEndLen(rem[5:]); end > 0 {
+					val := rem[5 : 5+end]
+					if val != "?" {
+						t.CachedOSC11 = val
+					}
+					pos = i + 5 + end + termLen
+					continue
+				}
+			} else if strings.HasPrefix(rem, "\x1b]1337;ReportCellSize=") {
+				prefixLen := len("\x1b]1337;ReportCellSize=")
+				if end, termLen := findOscEndLen(rem[prefixLen:]); end > 0 {
+					t.snoopReportCellSize(rem[prefixLen : prefixLen+end])
+					pos = i + prefixLen + end + termLen
+					continue
+				}
+			}
+
+		case 'P':
+			if strings.HasPrefix(rem, "\x1bP>|") {
+				if st := strings.Index(rem[4:], "\x1b\\"); st >= 0 {
+					t.CachedXTVersion = rem[:4+st+2]
+					pos = i + 4 + st + 2
+					continue
+				}
+			}
+
+		case '_':
+			if strings.HasPrefix(rem, "\x1b_G") {
+				if st := strings.Index(rem[3:], "\x1b\\"); st >= 0 {
+					t.snoopKittyReply(rem[3 : 3+st])
+					pos = i + 3 + st + 2
+					continue
+				}
+			}
+		}
+		pos = i + 2
 	}
-	// Quick scan for OSC 10/11 color responses: \x1b]10;rgb:...\x07 or \x1b\\
-	if len(data) < 8 {
+}
+
+func (t *Terminal) snoopReportCellSize(val string) {
+	parts := strings.Split(val, ";")
+	if len(parts) < 2 {
 		return
 	}
-	if idx := strings.Index(s, "\x1b]10;"); idx >= 0 {
-		if end := findOscEnd(s[idx+5:]); end > 0 {
-			val := s[idx+5 : idx+5+end]
-			if val != "?" {
-				t.CachedOSC10 = val
-			}
+	h, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+	w, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+	if err1 != nil || err2 != nil || h <= 0 || w <= 0 {
+		return
+	}
+	scale := 1.0
+	if len(parts) >= 3 {
+		if sc, err := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64); err == nil && sc > 0 {
+			scale = sc
 		}
 	}
-	if idx := strings.Index(s, "\x1b]11;"); idx >= 0 {
-		if end := findOscEnd(s[idx+5:]); end > 0 {
-			val := s[idx+5 : idx+5+end]
-			if val != "?" {
-				t.CachedOSC11 = val
-			}
-		}
+	if ch := int(h*scale + 0.5); ch > 0 {
+		t.CellHeight = ch
+	}
+	if cw := int(w*scale + 0.5); cw > 0 {
+		t.CellWidth = cw
 	}
 }
 
@@ -197,25 +369,101 @@ func parseDA1Reply(s string) (string, bool) {
 	return "", false
 }
 
+func parseDA2Reply(s string) (string, bool) {
+	if !strings.HasPrefix(s, "\x1b[>") || len(s) < 5 {
+		return "", false
+	}
+	hasDigit := false
+	for i := 3; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+			continue
+		}
+		if c == ';' {
+			continue
+		}
+		if c == 'c' && hasDigit {
+			return s[:i+1], true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func parseXTWinOpsReply(s string) (kind, h, w, consumed int, ok bool) {
+	if !strings.HasPrefix(s, "\x1b[") || len(s) < 7 {
+		return 0, 0, 0, 0, false
+	}
+	if s[2] != '4' && s[2] != '6' {
+		return 0, 0, 0, 0, false
+	}
+	if s[3] != ';' {
+		return 0, 0, 0, 0, false
+	}
+	end := -1
+	for i := 4; i < len(s) && i < 32; i++ {
+		c := s[i]
+		if c == 't' {
+			end = i
+			break
+		}
+		if (c < '0' || c > '9') && c != ';' {
+			return 0, 0, 0, 0, false
+		}
+	}
+	if end < 0 {
+		return 0, 0, 0, 0, false
+	}
+	parts := strings.Split(s[4:end], ";")
+	if len(parts) != 2 {
+		return 0, 0, 0, 0, false
+	}
+	hv, err1 := strconv.Atoi(parts[0])
+	wv, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return 0, 0, 0, 0, false
+	}
+	return int(s[2] - '0'), hv, wv, end + 1, true
+}
+
+func da1HasSixel(da1 string) bool {
+	if !strings.HasPrefix(da1, "\x1b[?") || !strings.HasSuffix(da1, "c") {
+		return false
+	}
+	inner := da1[3 : len(da1)-1]
+	parts := strings.Split(inner, ";")
+	// First param is terminal conformance level (e.g. 62, 63, 64); subsequent params are capabilities.
+	for i := 1; i < len(parts); i++ {
+		if parts[i] == "4" {
+			return true
+		}
+	}
+	return false
+}
+
 // DefaultDA1Reply returns the cached DA1 reply from the real outer terminal,
-// or a safe VT220 fallback if none has been observed yet.
+// or a safe VT220 fallback (advertising Sixel attribute 4 when Caps.Sixel is enabled).
 func (t *Terminal) DefaultDA1Reply() string {
 	if t.CachedDA1 != "" {
 		return t.CachedDA1
 	}
+	if t.Caps.Sixel {
+		return "\x1b[?62;4;22c"
+	}
 	return "\x1b[?62;22c"
 }
 
-func findOscEnd(s string) int {
+func findOscEndLen(s string) (int, int) {
 	for i := 0; i < len(s); i++ {
 		if s[i] == 0x07 {
-			return i
+			return i, 1
 		}
 		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
-			return i
+			return i, 2
 		}
 	}
-	return -1
+	return -1, 0
 }
 
 func (t *Terminal) resetAll() {
@@ -239,10 +487,16 @@ func (t *Terminal) resetAll() {
 	t.MouseEncoding = 0
 	t.CursorStyle = 0
 	t.ModifyOtherKeys = 0
+	t.SixelDisplayMode = false
+	t.SixelPrivateColors = false
+	t.SixelCursorRight = false
 	t.CharsetG0 = 'B'
 	t.CharsetG1 = 'B'
 	t.ActiveCharset = 0
 	t.lastRune = 0
+	if t.Graphics != nil {
+		t.Graphics.reset()
+	}
 }
 
 func (t *Terminal) softReset() {
@@ -575,6 +829,38 @@ func (t *Terminal) csiDispatch(private byte, intermediates []byte, params *CSIPa
 				}
 				t.reply(fmt.Sprintf("\x1b[?%d;%dR", row, s.CursorCol+1))
 			}
+		case 'S': // XTSMGRAPHICS: CSI ? Pi ; Pa ; Pv S
+			pi := params.Get(0, 0)
+			pa := params.Get(1, 0)
+			switch pi {
+			case 1: // Number of color registers
+				if !t.Caps.Sixel {
+					t.reply("\x1b[?1;3S")
+					return
+				}
+				switch pa {
+				case 1, 2, 4:
+					t.reply("\x1b[?1;0;1024S")
+				case 3:
+					pv := clamp(params.Get(2, 256), 16, 1024)
+					t.reply(fmt.Sprintf("\x1b[?1;0;%dS", pv))
+				default:
+					t.reply("\x1b[?1;2S")
+				}
+			case 2: // Sixel graphics geometry
+				if !t.Caps.Sixel {
+					t.reply("\x1b[?2;3S")
+					return
+				}
+				switch pa {
+				case 1, 2, 3, 4:
+					t.reply(fmt.Sprintf("\x1b[?2;0;%d;%dS", t.WindowWidthPx(), t.WindowHeightPx()))
+				default:
+					t.reply("\x1b[?2;2S")
+				}
+			default:
+				t.reply(fmt.Sprintf("\x1b[?%d;1S", pi))
+			}
 		}
 		return
 	}
@@ -593,7 +879,11 @@ func (t *Terminal) csiDispatch(private byte, intermediates []byte, params *CSIPa
 				t.ModifyOtherKeys = params.Get(1, 0)
 			}
 		case 'q': // XTVERSION
-			t.reply("\x1bP>|mplex(0.1)\x1b\\")
+			if t.CachedXTVersion != "" {
+				t.reply(t.CachedXTVersion)
+			} else {
+				t.reply("\x1bP>|mplex(0.1)\x1b\\")
+			}
 		}
 		return
 	}
@@ -793,6 +1083,15 @@ func (t *Terminal) csiDispatch(private byte, intermediates []byte, params *CSIPa
 		if params.Len() == 0 {
 			t.saveCursor()
 		}
+	case 't': // XTWINOPS - Window / Cell size queries
+		switch params.Get(0, 0) {
+		case 14: // Report text area size in pixels
+			t.reply(fmt.Sprintf("\x1b[4;%d;%dt", t.WindowHeightPx(), t.WindowWidthPx()))
+		case 16: // Report character cell size in pixels
+			t.reply(fmt.Sprintf("\x1b[6;%d;%dt", t.CellHeightPx(), t.CellWidthPx()))
+		case 18: // Report text area size in characters
+			t.reply(fmt.Sprintf("\x1b[8;%d;%dt", t.Main.Rows, t.Main.Cols))
+		}
 	case 'u': // SCORC - Restore Cursor Position (no private prefix)
 		t.restoreCursor()
 	}
@@ -890,23 +1189,41 @@ func (t *Terminal) eraseInLine(mode int) {
 func (t *Terminal) eraseInDisplay(mode int) {
 	s := t.Active()
 	s.PendingWrap = false
+	visTop := s.BaseLine + int64(len(s.Scrollback))
+	erasedGraphics := false
 	switch mode {
 	case 0: // Cursor to end of display
 		t.eraseInLine(0)
 		for r := s.CursorRow + 1; r < s.Rows; r++ {
 			s.Lines[r] = makeBlankLine(s.Cols, t.Style.Bg, 0)
 		}
+		startRow := s.CursorRow
+		if s.CursorCol > 0 {
+			startRow++
+		}
+		if startRow < s.Rows {
+			erasedGraphics = s.Graphics.eraseRange(visTop+int64(startRow), visTop+int64(s.Rows-1))
+		}
 	case 1: // Start of display to cursor
 		for r := 0; r < s.CursorRow; r++ {
 			s.Lines[r] = makeBlankLine(s.Cols, t.Style.Bg, 0)
 		}
 		t.eraseInLine(1)
+		if s.CursorRow >= 0 {
+			erasedGraphics = s.Graphics.eraseRange(visTop, visTop+int64(s.CursorRow))
+		}
 	case 2: // Entire visible display
 		for r := 0; r < s.Rows; r++ {
 			s.Lines[r] = makeBlankLine(s.Cols, t.Style.Bg, 0)
 		}
+		erasedGraphics = s.Graphics.eraseRange(visTop, visTop+int64(s.Rows-1))
 	case 3: // Clear scrollback buffer (xterm CSI 3 J)
+		s.BaseLine += int64(len(s.Scrollback))
 		s.Scrollback = s.Scrollback[:0]
+		erasedGraphics = s.Graphics.pruneBefore(s.BaseLine)
+	}
+	if erasedGraphics {
+		t.pruneOrphanedAnonKittyImages()
 	}
 }
 
@@ -938,7 +1255,11 @@ func (t *Terminal) setDECMode(mode int, enabled bool) {
 			t.Alt.reset(t.Main.Rows, t.Main.Cols)
 		} else if !enabled && t.InAltScreen {
 			t.InAltScreen = false
+			t.Alt.Graphics.clear()
+			t.pruneOrphanedAnonKittyImages()
 		}
+	case 80:
+		t.SixelDisplayMode = enabled
 	case 1048:
 		if enabled {
 			t.saveCursor()
@@ -955,6 +1276,8 @@ func (t *Terminal) setDECMode(mode int, enabled bool) {
 		} else {
 			if t.InAltScreen {
 				t.InAltScreen = false
+				t.Alt.Graphics.clear()
+				t.pruneOrphanedAnonKittyImages()
 				t.restoreCursor()
 			}
 		}
@@ -972,10 +1295,14 @@ func (t *Terminal) setDECMode(mode int, enabled bool) {
 		} else if t.MouseEncoding == mode {
 			t.MouseEncoding = 0
 		}
+	case 1070:
+		t.SixelPrivateColors = enabled
 	case 2004:
 		t.BracketedPaste = enabled
 	case 2026:
 		t.SyncOutput = enabled
+	case 8452:
+		t.SixelCursorRight = enabled
 	}
 }
 
@@ -1000,16 +1327,22 @@ func (t *Terminal) queryDECMode(mode int) int {
 		return boolStatus(t.CursorVisible)
 	case 47, 1047, 1049:
 		return boolStatus(t.InAltScreen)
+	case 80:
+		return boolStatus(t.SixelDisplayMode)
 	case 1000, 1002, 1003:
 		return boolStatus(t.MouseMode == mode)
 	case 1004:
 		return boolStatus(t.FocusEvents)
 	case 1005, 1006, 1015, 1016:
 		return boolStatus(t.MouseEncoding == mode)
+	case 1070:
+		return boolStatus(t.SixelPrivateColors)
 	case 2004:
 		return boolStatus(t.BracketedPaste)
 	case 2026:
 		return boolStatus(t.SyncOutput)
+	case 8452:
+		return boolStatus(t.SixelCursorRight)
 	default:
 		return 0
 	}
@@ -1247,6 +1580,8 @@ func (t *Terminal) oscDispatch(data []byte) {
 			}
 			t.reply("\x1b]11;" + val + "\x1b\\")
 		}
+	case 1337: // iTerm2 proprietary sequences (File=, MultipartFile=, FilePart=, FileEnd, ReportCellSize)
+		t.handleOSC1337(rest)
 	}
 }
 

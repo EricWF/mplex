@@ -2,7 +2,11 @@ package daemon_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -730,4 +734,198 @@ func TestSessionExitWithBackgroundDescendantHoldingPTY(t *testing.T) {
 	if !outer.screenContains("FINAL_OUTPUT_BEFORE_EXIT") {
 		t.Fatalf("final output before exit was not drained to client")
 	}
+}
+
+func makeSmallPNG(t *testing.T, w, h int) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{40, 160, 220, 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestDetachedSessionKittySixelITerm2AndSwitchCleanup(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-img-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+
+	d := daemon.New(sock)
+	go func() {
+		_ = d.Start()
+	}()
+	defer d.Close()
+
+	// Control CLI creates sessions detached (no interactive window attached yet!).
+	var cli *client.RPCConn
+	waitFor(t, 2*time.Second, "daemon socket", func() bool {
+		c, err := client.Dial(sock, nil)
+		if err != nil {
+			return false
+		}
+		cli = c
+		return true
+	})
+	defer cli.Close()
+
+	pngB64 := makeSmallPNG(t, 40, 40)
+	sixelData := `"1;1;40;40#0;2;100;0;0#0!40~-!40~-!40~-!40~-!40~-!40~-!40~`
+
+	// Detached script probes Kitty graphics (a=q), XTWINOPS (14t, 16t), XTSMGRAPHICS (?2;1S),
+	// and OSC 1337 ReportCellSize, waits for replies so we prove detached queries never hang,
+	// then emits Kitty, Sixel, and iTerm2 images plus scrollback lines.
+	script := fmt.Sprintf(`
+stty -icanon min 1 time 0 -echo
+# 1. Probe Kitty graphics query and verify ";OK" arrives ending with ESC \
+printf '\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\'
+while :; do
+  ch=$(dd bs=1 count=1 2>/dev/null)
+  [ "$ch" = "\\" ] && break
+done
+# 2. Probe XTWINOPS 16t (cell pixel size) ending with 't'
+printf '\033[16t'
+while :; do
+  ch=$(dd bs=1 count=1 2>/dev/null)
+  [ "$ch" = "t" ] && break
+done
+# 3. Probe XTSMGRAPHICS geometry ending with 'S'
+printf '\033[?2;1S'
+while :; do
+  ch=$(dd bs=1 count=1 2>/dev/null)
+  [ "$ch" = "S" ] && break
+done
+# 4. Probe OSC 1337 ReportCellSize ending with '\'
+printf '\033]1337;ReportCellSize\007'
+while :; do
+  ch=$(dd bs=1 count=1 2>/dev/null)
+  [ "$ch" = "\\" ] && break
+done
+
+printf 'PROBES_OK\n'
+printf '\033_Ga=T,f=100,i=1,q=2,c=4,r=2;%s\033\\\n'
+i=1
+while [ $i -le 18 ]; do
+  printf 'BG_LOG_%%02d\n' "$i"
+  i=$((i+1))
+done
+printf '\033P0;1;0q%s\033\\\n'
+printf '\033]1337;File=inline=1;width=4;height=2:%s\007\n'
+printf 'IMAGES_EMITTED_OK\n'
+exec cat
+`, pngB64, sixelData, pngB64)
+
+	bgSess, err := cli.Create(protocol.CreateReq{
+		Name: "bg-img",
+		Cmd:  []string{"/bin/sh", "-c", script},
+		Env:  []string{"TERM=xterm-256color"},
+		Size: protocol.WinSize{Rows: 24, Cols: 80}, // 0x0 pixels: daemon fills default pixels
+	})
+	if err != nil {
+		t.Fatalf("create bg-img: %v", err)
+	}
+
+	plainSess, err := cli.Create(protocol.CreateReq{
+		Name: "plain",
+		Cmd:  []string{"/bin/sh", "-c", `printf "PLAIN_SESSION_READY\n"; exec cat`},
+		Env:  []string{"TERM=xterm-256color"},
+		Size: protocol.WinSize{Rows: 16, Cols: 60},
+	})
+	if err != nil {
+		t.Fatalf("create plain: %v", err)
+	}
+
+	// Wait while completely DETACHED for probes to succeed and all images to emit!
+	waitFor(t, 4*time.Second, "detached probes + images emitted", func() bool {
+		capResp, err := cli.Capture(protocol.CaptureReq{Target: bgSess.ID, IncludeScrollback: true})
+		return err == nil && strings.Contains(capResp.Text, "PROBES_OK") && strings.Contains(capResp.Text, "IMAGES_EMITTED_OK")
+	})
+
+	// Now connect an interactive client (at a DIFFERENT window size 16x60, 600x320 px!)
+	// and attach to bg-img!
+	outer := newOuterTermSink(16, 60)
+	outer.term.SetPixelSize(600, 320)
+	rc, err := client.Dial(sock, outer)
+	if err != nil {
+		t.Fatalf("dial interactive client: %v", err)
+	}
+	defer rc.Close()
+
+	attachSz := protocol.WinSize{Rows: 16, Cols: 60, XPixel: 600, YPixel: 320}
+	if _, err := rc.Hello(protocol.HelloReq{
+		Size:        attachSz,
+		Term:        "xterm-256color",
+		TermProgram: "WezTerm",
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+
+	if _, err := rc.Attach(protocol.AttachReq{Target: bgSess.ID, Size: attachSz, ReplayLines: 500}); err != nil {
+		t.Fatalf("attach bg-img: %v", err)
+	}
+
+	// Outer terminal MUST receive text, scrollback, AND all 3 replayed image protocols!
+	waitFor(t, 3*time.Second, "replayed Kitty + Sixel + iTerm2 images on attach", func() bool {
+		outer.mu.Lock()
+		defer outer.mu.Unlock()
+		return len(outer.term.Main.Graphics.KittyImages) == 1 &&
+			outer.term.Main.Graphics.KittyImages[1] != nil &&
+			len(outer.term.Main.Graphics.Kitty) == 1 &&
+			len(outer.term.Main.Graphics.Sixel) == 1 &&
+			len(outer.term.Main.Graphics.ITerm2) == 1
+	})
+	if !outer.screenContains("IMAGES_EMITTED_OK") || !outer.scrollbackContains("PROBES_OK") {
+		t.Fatalf("expected text and scrollback alongside images")
+	}
+
+	// Pause on bg-img MUST report HasKittyGraphics=true (so switcher knows to clear alt Kitty placements).
+	pauseResp, err := rc.PauseWithResp(true)
+	if err != nil || !pauseResp.HasKittyGraphics {
+		t.Fatalf("PauseWithResp on bg-img = (%+v, %v), want HasKittyGraphics=true", pauseResp, err)
+	}
+
+	// Switch to plain session (no images): outer terminal's Kitty images MUST be wiped!
+	if _, err := rc.Attach(protocol.AttachReq{Target: plainSess.ID, Size: attachSz, ReplayLines: 500}); err != nil {
+		t.Fatalf("attach plain: %v", err)
+	}
+	waitFor(t, 3*time.Second, "outer Kitty graphics cleared on switch to plain", func() bool {
+		outer.mu.Lock()
+		defer outer.mu.Unlock()
+		return !outer.term.HasKittyGraphics() &&
+			len(outer.term.Main.Graphics.Sixel) == 0 &&
+			len(outer.term.Main.Graphics.ITerm2) == 0
+	})
+	if !outer.screenContains("PLAIN_SESSION_READY") {
+		t.Fatalf("plain session text missing")
+	}
+
+	// Pause on plain session MUST report HasKittyGraphics=false.
+	pausePlain, err := rc.PauseWithResp(true)
+	if err != nil || pausePlain.HasKittyGraphics {
+		t.Fatalf("PauseWithResp on plain = (%+v, %v), want HasKittyGraphics=false", pausePlain, err)
+	}
+
+	// Switch BACK to bg-img: all 3 images MUST reappear cleanly!
+	if _, err := rc.Attach(protocol.AttachReq{Target: bgSess.ID, Size: attachSz, ReplayLines: 500}); err != nil {
+		t.Fatalf("reattach bg-img: %v", err)
+	}
+	waitFor(t, 3*time.Second, "images restored after switching back to bg-img", func() bool {
+		outer.mu.Lock()
+		defer outer.mu.Unlock()
+		return len(outer.term.Main.Graphics.KittyImages) == 1 &&
+			len(outer.term.Main.Graphics.Kitty) == 1 &&
+			len(outer.term.Main.Graphics.Sixel) == 1 &&
+			len(outer.term.Main.Graphics.ITerm2) == 1
+	})
+
+	_, _ = cli.Kill("", true)
 }

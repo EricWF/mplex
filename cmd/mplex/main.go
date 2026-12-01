@@ -373,7 +373,7 @@ func runNewCmd(socketPath, keySpec, namingMode string, scrollback, replayLines i
 			Shell:      os.Getenv("SHELL"),
 			Cmd:        cmdArgs,
 			Env:        os.Environ(),
-			Size:       protocol.WinSize{Rows: 24, Cols: 80},
+			Size:       detectWinSize(),
 			Scrollback: scrollback,
 			NamingMode: namingMode,
 		})
@@ -396,12 +396,7 @@ func runNewCmd(socketPath, keySpec, namingMode string, scrollback, replayLines i
 		}
 		defer rc.Close()
 
-		sz := protocol.WinSize{Rows: 24, Cols: 80}
-		if term.IsTerminal(int(os.Stdin.Fd())) {
-			if ws, wsErr := pty.GetsizeFull(os.Stdin); wsErr == nil && ws.Rows > 0 && ws.Cols > 0 {
-				sz = protocol.WinSize{Rows: ws.Rows, Cols: ws.Cols, XPixel: ws.X, YPixel: ws.Y}
-			}
-		}
+		sz := detectWinSize()
 		sess, err := rc.Create(protocol.CreateReq{
 			Name:       name,
 			Cwd:        startDir,
@@ -509,7 +504,7 @@ func switchInsideMplex(socketPath, target string, createIfMissing bool, scrollba
 			Cwd:        wd,
 			Shell:      os.Getenv("SHELL"),
 			Env:        os.Environ(),
-			Size:       protocol.WinSize{Rows: 24, Cols: 80},
+			Size:       detectWinSize(),
 			Scrollback: scrollback,
 			NamingMode: namingMode,
 		})
@@ -1374,4 +1369,20 @@ Switcher Keys:
   Alt/Shift+Up/Down / Ctrl+B/F / Mouse wheel: scroll preview pane
   Press trigger key twice to send the literal key to your session.
 `)
+}
+
+func detectWinSize() protocol.WinSize {
+	for _, f := range []*os.File{os.Stdin, os.Stdout} {
+		if f != nil && term.IsTerminal(int(f.Fd())) {
+			if ws, err := pty.GetsizeFull(f); err == nil && ws.Rows > 0 && ws.Cols > 0 {
+				return protocol.WinSize{
+					Rows:   ws.Rows,
+					Cols:   ws.Cols,
+					XPixel: ws.X,
+					YPixel: ws.Y,
+				}
+			}
+		}
+	}
+	return protocol.WinSize{Rows: 24, Cols: 80}
 }

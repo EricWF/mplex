@@ -20,13 +20,16 @@ const (
 	stateDcsPassthrough
 	stateDcsIgnore
 	stateOscString
-	stateSosPmApcString
+	stateSosPmString
+	stateApcString
 )
 
 const (
-	maxCSIParams    = 32
-	maxCSISubParams = 8
-	maxOscBytes     = 512 * 1024
+	maxCSIParams         = 32
+	maxCSISubParams      = 8
+	maxOscBytes          = 512 * 1024
+	maxImagePayloadBytes = 16 * 1024 * 1024
+	bufShrinkThreshold   = 128 * 1024
 )
 
 // CSIParams holds parsed semicolon-separated parameters and optional colon-separated subparameters.
@@ -134,6 +137,8 @@ type parserHandler interface {
 	escDispatch(intermediates []byte, final byte)
 	csiDispatch(private byte, intermediates []byte, params *CSIParams, final byte)
 	oscDispatch(data []byte)
+	dcsDispatch(private byte, intermediates []byte, params *CSIParams, final byte, data []byte)
+	apcDispatch(data []byte)
 }
 
 type parser struct {
@@ -144,8 +149,19 @@ type parser struct {
 	intermLen     int
 	params        CSIParams
 
-	oscBuf []byte
-	oscEsc bool // saw ESC inside OSC/DCS/APC string (waiting for '\' ST)
+	oscBuf      []byte
+	oscOverflow bool
+
+	apcBuf      []byte
+	apcIgnore   bool
+	apcOverflow bool
+
+	dcsBuf      []byte
+	dcsFinal    byte
+	dcsCapture  bool
+	dcsOverflow bool
+
+	oscEsc bool // saw ESC inside OSC/DCS/APC/SOS/PM string (waiting for '\' ST)
 
 	// Streaming UTF-8 accumulator for Ground state.
 	utf8Buf [4]byte
@@ -158,10 +174,45 @@ func (p *parser) reset() {
 	p.private = 0
 	p.intermLen = 0
 	p.params.reset()
-	p.oscBuf = p.oscBuf[:0]
+	p.clearStrings()
 	p.oscEsc = false
 	p.utf8Len = 0
 	p.utf8Exp = 0
+}
+
+func (p *parser) clearStrings() {
+	p.oscBuf = shrinkBuf(p.oscBuf)
+	p.oscOverflow = false
+	p.apcBuf = shrinkBuf(p.apcBuf)
+	p.apcIgnore = false
+	p.apcOverflow = false
+	p.dcsBuf = shrinkBuf(p.dcsBuf)
+	p.dcsFinal = 0
+	p.dcsCapture = false
+	p.dcsOverflow = false
+}
+
+func shrinkBuf(b []byte) []byte {
+	if cap(b) > bufShrinkThreshold {
+		return nil
+	}
+	return b[:0]
+}
+
+func isLargeImageOSC(buf []byte) bool {
+	return hasPrefixBytes(buf, "1337;File") || hasPrefixBytes(buf, "1337;MultipartFile")
+}
+
+func hasPrefixBytes(buf []byte, prefix string) bool {
+	if len(buf) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if buf[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *parser) clearSeq() {
@@ -175,6 +226,42 @@ func (p *parser) collectInterm(b byte) {
 		p.intermediates[p.intermLen] = b
 		p.intermLen++
 	}
+}
+
+func (p *parser) enterDcsPassthrough(final byte) {
+	p.dcsFinal = final
+	p.dcsBuf = shrinkBuf(p.dcsBuf)
+	p.dcsOverflow = false
+	// Capture Sixel DCS payloads (final 'q', no private/intermediate bytes).
+	p.dcsCapture = final == 'q' && p.private == 0 && p.intermLen == 0
+	p.state = stateDcsPassthrough
+}
+
+func (p *parser) finishOsc(h parserHandler) {
+	if !p.oscOverflow {
+		h.oscDispatch(p.oscBuf)
+	}
+	p.oscBuf = shrinkBuf(p.oscBuf)
+	p.oscOverflow = false
+}
+
+func (p *parser) finishApc(h parserHandler) {
+	if !p.apcIgnore && !p.apcOverflow && len(p.apcBuf) > 0 {
+		h.apcDispatch(p.apcBuf)
+	}
+	p.apcBuf = shrinkBuf(p.apcBuf)
+	p.apcIgnore = false
+	p.apcOverflow = false
+}
+
+func (p *parser) finishDcs(h parserHandler) {
+	if p.dcsCapture && !p.dcsOverflow {
+		h.dcsDispatch(p.private, p.intermediates[:p.intermLen], &p.params, p.dcsFinal, p.dcsBuf)
+	}
+	p.dcsBuf = shrinkBuf(p.dcsBuf)
+	p.dcsFinal = 0
+	p.dcsCapture = false
+	p.dcsOverflow = false
 }
 
 func (p *parser) feed(data []byte, h parserHandler) {
@@ -200,21 +287,23 @@ func (p *parser) feed(data []byte, h parserHandler) {
 			h.printRune(utf8.RuneError)
 		}
 
-		// Handle ESC inside string states (OSC / DCS / APC) looking for ST (ESC \).
+		// Handle ESC inside string states (OSC / DCS / APC / SOS / PM) looking for ST (ESC \).
 		if p.oscEsc {
 			p.oscEsc = false
 			if b == '\\' {
-				if p.state == stateOscString {
-					h.oscDispatch(p.oscBuf)
-					p.oscBuf = p.oscBuf[:0]
+				switch p.state {
+				case stateOscString:
+					p.finishOsc(h)
+				case stateApcString:
+					p.finishApc(h)
+				case stateDcsPassthrough:
+					p.finishDcs(h)
 				}
 				p.state = stateGround
 				continue
 			}
 			// Not ST: terminate string silently and process b in Escape state!
-			if p.state == stateOscString {
-				p.oscBuf = p.oscBuf[:0]
-			}
+			p.clearStrings()
 			p.clearSeq()
 			p.state = stateEscape
 			// fall through to stateEscape processing for b
@@ -223,12 +312,12 @@ func (p *parser) feed(data []byte, h parserHandler) {
 		// Universal anywhere transitions (CAN / SUB / ESC).
 		switch b {
 		case 0x18, 0x1A: // CAN, SUB
-			p.oscBuf = p.oscBuf[:0]
+			p.clearStrings()
 			p.state = stateGround
 			h.execute(b)
 			continue
 		case 0x1B: // ESC
-			if p.state == stateOscString || p.state == stateDcsPassthrough || p.state == stateSosPmApcString {
+			if p.state == stateOscString || p.state == stateDcsPassthrough || p.state == stateDcsIgnore || p.state == stateSosPmString || p.state == stateApcString {
 				p.oscEsc = true
 				continue
 			}
@@ -278,13 +367,19 @@ func (p *parser) feed(data []byte, h parserHandler) {
 				p.clearSeq()
 				p.state = stateCsiEntry
 			case b == ']':
-				p.oscBuf = p.oscBuf[:0]
+				p.oscBuf = shrinkBuf(p.oscBuf)
+				p.oscOverflow = false
 				p.state = stateOscString
 			case b == 'P':
 				p.clearSeq()
 				p.state = stateDcsEntry
-			case b == 'X', b == '^', b == '_': // SOS, PM, APC (e.g. Kitty graphics)
-				p.state = stateSosPmApcString
+			case b == 'X', b == '^': // SOS, PM
+				p.state = stateSosPmString
+			case b == '_': // APC (e.g. Kitty graphics)
+				p.apcBuf = shrinkBuf(p.apcBuf)
+				p.apcIgnore = false
+				p.apcOverflow = false
+				p.state = stateApcString
 			case b >= 0x30 && b <= 0x7E:
 				h.escDispatch(p.intermediates[:p.intermLen], b)
 				p.state = stateGround
@@ -386,44 +481,113 @@ func (p *parser) feed(data []byte, h parserHandler) {
 			}
 
 		case stateOscString:
-			if b == 0x07 { // BEL terminates OSC
-				h.oscDispatch(p.oscBuf)
-				p.oscBuf = p.oscBuf[:0]
+			if b == 0x07 || b == 0x9C { // BEL or 8-bit ST terminates OSC
+				p.finishOsc(h)
 				p.state = stateGround
-			} else if b == 0x9C { // 8-bit ST
-				h.oscDispatch(p.oscBuf)
-				p.oscBuf = p.oscBuf[:0]
-				p.state = stateGround
-			} else if b >= 0x20 || b == '\t' {
-				if len(p.oscBuf) < maxOscBytes {
+			} else if !p.oscOverflow && (b >= 0x20 || b == '\t') {
+				limit := maxOscBytes
+				if len(p.oscBuf) >= maxOscBytes && isLargeImageOSC(p.oscBuf) {
+					limit = maxImagePayloadBytes
+				}
+				if len(p.oscBuf) < limit {
 					p.oscBuf = append(p.oscBuf, b)
+				} else if isLargeImageOSC(p.oscBuf) {
+					p.oscOverflow = true
+					p.oscBuf = shrinkBuf(p.oscBuf)
 				}
 			}
 
 		case stateDcsEntry:
 			switch {
 			case b >= 0x20 && b <= 0x2F:
+				p.collectInterm(b)
 				p.state = stateDcsIntermediate
-			case b >= 0x30 && b <= 0x3F:
+			case b >= '0' && b <= '9':
+				p.params.pushDigit(b)
+				p.state = stateDcsParam
+			case b == ';':
+				p.params.nextParam()
+				p.state = stateDcsParam
+			case b == ':':
+				p.params.nextSubParam()
+				p.state = stateDcsParam
+			case b >= 0x3C && b <= 0x3F:
+				p.private = b
 				p.state = stateDcsParam
 			case b >= 0x40 && b <= 0x7E:
-				p.state = stateDcsPassthrough
+				p.enterDcsPassthrough(b)
+			case b == 0x9C:
+				p.state = stateGround
 			}
 
 		case stateDcsParam:
 			switch {
+			case b >= '0' && b <= '9':
+				p.params.pushDigit(b)
+			case b == ';':
+				p.params.nextParam()
+			case b == ':':
+				p.params.nextSubParam()
 			case b >= 0x20 && b <= 0x2F:
+				p.collectInterm(b)
 				p.state = stateDcsIntermediate
+			case b >= 0x3C && b <= 0x3F:
+				p.state = stateDcsIgnore
 			case b >= 0x40 && b <= 0x7E:
-				p.state = stateDcsPassthrough
+				p.enterDcsPassthrough(b)
+			case b == 0x9C:
+				p.state = stateGround
 			}
 
 		case stateDcsIntermediate:
-			if b >= 0x40 && b <= 0x7E {
-				p.state = stateDcsPassthrough
+			switch {
+			case b >= 0x20 && b <= 0x2F:
+				p.collectInterm(b)
+			case b >= 0x30 && b <= 0x3F:
+				p.state = stateDcsIgnore
+			case b >= 0x40 && b <= 0x7E:
+				p.enterDcsPassthrough(b)
+			case b == 0x9C:
+				p.state = stateGround
 			}
 
-		case stateDcsPassthrough, stateDcsIgnore, stateSosPmApcString:
+		case stateDcsPassthrough:
+			if b == 0x9C {
+				p.finishDcs(h)
+				p.state = stateGround
+			} else if p.dcsCapture && !p.dcsOverflow {
+				if (b >= 0x20 && b <= 0x7E) || b == '\r' || b == '\n' || b == '\t' {
+					if len(p.dcsBuf) < maxImagePayloadBytes {
+						p.dcsBuf = append(p.dcsBuf, b)
+					} else {
+						p.dcsOverflow = true
+						p.dcsBuf = shrinkBuf(p.dcsBuf)
+					}
+				}
+			}
+
+		case stateApcString:
+			if b == 0x9C {
+				p.finishApc(h)
+				p.state = stateGround
+			} else if !p.apcIgnore && !p.apcOverflow {
+				if len(p.apcBuf) == 0 {
+					if b != 'G' {
+						p.apcIgnore = true
+					} else {
+						p.apcBuf = append(p.apcBuf, b)
+					}
+				} else if (b >= 0x20 && b <= 0x7E) || b == '\r' || b == '\n' || b == '\t' {
+					if len(p.apcBuf) < maxImagePayloadBytes {
+						p.apcBuf = append(p.apcBuf, b)
+					} else {
+						p.apcOverflow = true
+						p.apcBuf = shrinkBuf(p.apcBuf)
+					}
+				}
+			}
+
+		case stateDcsIgnore, stateSosPmString:
 			// Ignore bytes until ST (ESC \ handled above) or 8-bit ST (0x9C).
 			if b == 0x9C {
 				p.state = stateGround

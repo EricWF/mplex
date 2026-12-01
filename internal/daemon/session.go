@@ -100,17 +100,59 @@ func newSession(d *Daemon, id, name string, req protocol.CreateReq, socketPath s
 	env := buildSessionEnv(req.Env, id, name, socketPath)
 	cmd.Env = env
 
+	var profile outerTermProfile
+	if d != nil {
+		profile = d.snapshotOuterProfile()
+	}
+
+	xPixel := req.Size.XPixel
+	yPixel := req.Size.YPixel
+	if xPixel == 0 || yPixel == 0 {
+		cw := profile.cellW
+		if cw <= 0 {
+			cw = 10
+		}
+		ch := profile.cellH
+		if ch <= 0 {
+			ch = 20
+		}
+		if xPixel == 0 {
+			xPixel = uint16(min(cols*cw, 65535))
+		}
+		if yPixel == 0 {
+			yPixel = uint16(min(rows*ch, 65535))
+		}
+	}
+
 	winSize := &pty.Winsize{
 		Rows: uint16(rows),
 		Cols: uint16(cols),
-		X:    req.Size.XPixel,
-		Y:    req.Size.YPixel,
+		X:    xPixel,
+		Y:    yPixel,
 	}
 
 	ptmx, err := pty.StartWithSize(cmd, winSize)
 	if err != nil {
 		return nil, fmt.Errorf("start pty: %w", err)
 	}
+
+	termVT := vt.New(rows, cols, scrollback)
+	termVT.SetPixelSize(int(xPixel), int(yPixel))
+	envCaps, envCertain := vt.DetectGraphicsCaps("", "", req.Env)
+	if envCertain {
+		termVT.Caps = envCaps
+	} else if profile.capsCertain {
+		termVT.Caps = profile.caps
+	} else {
+		termVT.Caps = vt.DefaultGraphicsCaps()
+	}
+	if !envCertain || (profile.capsCertain && envCaps == profile.caps) {
+		termVT.CachedDA1 = profile.cachedDA1
+		termVT.CachedDA2 = profile.cachedDA2
+		termVT.CachedXTVersion = profile.cachedXTVersion
+	}
+	termVT.CachedOSC10 = profile.cachedOSC10
+	termVT.CachedOSC11 = profile.cachedOSC11
 
 	now := time.Now()
 	s := &Session{
@@ -121,8 +163,8 @@ func newSession(d *Daemon, id, name string, req protocol.CreateReq, socketPath s
 		createdAt:    now,
 		initialCwd:   cwd,
 		name:         name,
-		vt:           vt.New(rows, cols, scrollback),
-		size:         protocol.WinSize{Rows: uint16(rows), Cols: uint16(cols), XPixel: req.Size.XPixel, YPixel: req.Size.YPixel},
+		vt:           termVT,
+		size:         protocol.WinSize{Rows: uint16(rows), Cols: uint16(cols), XPixel: xPixel, YPixel: yPixel},
 		followers:    make(map[*ClientConn]struct{}),
 		lastActiveAt: now,
 		queryReplyCh: make(chan []byte, 64),
@@ -214,15 +256,20 @@ func (s *Session) readLoop() {
 			s.lastActiveAt = time.Now()
 			client := s.client
 			paused := s.paused
+			markOuterKitty := false
 			if client != nil && !paused {
 				s.lastSeenGen = s.vt.Generation
 				s.lastSeenBell = s.vt.BellCount
+				markOuterKitty = s.vt.HasKittyGraphics()
 				client.enqueueFrame(protocol.MsgStdout, chunk)
 			}
 			for f := range s.followers {
 				f.enqueueFrame(protocol.MsgStdout, chunk)
 			}
 			s.mu.Unlock()
+			if markOuterKitty {
+				client.setOuterHasKitty(true)
+			}
 		}
 		if err != nil {
 			// On Linux PTY masters, EIO indicates the slave side closed (normal process exit).
@@ -327,7 +374,32 @@ func (s *Session) WriteInput(data []byte) error {
 	s.mu.Lock()
 	s.vt.SnoopClientInput(data)
 	s.lastActiveAt = time.Now()
+	var snooped outerTermProfile
+	hasSnooped := false
+	if s.daemon != nil {
+		snooped = outerTermProfile{
+			caps:            s.vt.Caps,
+			cellW:           s.vt.CellWidth,
+			cellH:           s.vt.CellHeight,
+			cachedDA1:       s.vt.CachedDA1,
+			cachedDA2:       s.vt.CachedDA2,
+			cachedXTVersion: s.vt.CachedXTVersion,
+			cachedOSC10:     s.vt.CachedOSC10,
+			cachedOSC11:     s.vt.CachedOSC11,
+		}
+		if s.vt.Graphics != nil {
+			snooped.snoopedKittyOK = s.vt.Graphics.SnoopedKittyOK
+		}
+		hasSnooped = snooped.cachedDA1 != "" || snooped.cachedDA2 != "" ||
+			snooped.cachedXTVersion != "" || snooped.cachedOSC10 != "" ||
+			snooped.cachedOSC11 != "" || snooped.snoopedKittyOK ||
+			snooped.cellW > 0 || snooped.cellH > 0
+	}
 	s.mu.Unlock()
+
+	if hasSnooped {
+		s.daemon.observeSnoopedProfile(snooped)
+	}
 
 	_, err := s.ptmx.Write(data)
 	return err
@@ -347,6 +419,16 @@ func (s *Session) resizeLocked(sz protocol.WinSize) {
 	if sz.Rows == 0 || sz.Cols == 0 {
 		return
 	}
+	if sz.XPixel == 0 || sz.YPixel == 0 {
+		cw := s.vt.CellWidthPx()
+		ch := s.vt.CellHeightPx()
+		if sz.XPixel == 0 {
+			sz.XPixel = uint16(min(int(sz.Cols)*cw, 65535))
+		}
+		if sz.YPixel == 0 {
+			sz.YPixel = uint16(min(int(sz.Rows)*ch, 65535))
+		}
+	}
 	if sz == s.size {
 		return
 	}
@@ -357,7 +439,7 @@ func (s *Session) resizeLocked(sz protocol.WinSize) {
 		X:    sz.XPixel,
 		Y:    sz.YPixel,
 	})
-	s.vt.Resize(int(sz.Rows), int(sz.Cols))
+	s.vt.ResizeWithPixels(int(sz.Rows), int(sz.Cols), int(sz.XPixel), int(sz.YPixel))
 	if s.client != nil && !s.paused {
 		s.lastSeenGen = s.vt.Generation
 	}
@@ -367,6 +449,8 @@ func (s *Session) resizeLocked(sz protocol.WinSize) {
 // the full synchronized replay, and enqueues MsgAttachResp + MsgReplay strictly
 // before any subsequent MsgStdout frames.
 func (s *Session) Attach(c *ClientConn, sz protocol.WinSize, replayLines int) (protocol.SessionInfo, error) {
+	clearOuterKitty := c.outerHasKitty()
+
 	s.mu.Lock()
 	if s.exited {
 		s.mu.Unlock()
@@ -394,7 +478,11 @@ func (s *Session) Attach(c *ClientConn, sz protocol.WinSize, replayLines int) (p
 	if replayLines <= 0 {
 		replayLines = defaultScrollback
 	}
-	replay := s.vt.BuildReplay(replayLines)
+	replay := s.vt.BuildReplayWithOptions(vt.ReplayOptions{
+		MaxScrollbackLines: replayLines,
+		ClearOuterKitty:    clearOuterKitty,
+	})
+	hasKitty := s.vt.HasKittyGraphics()
 	inAlt := s.vt.InAltScreen
 	s.client = c
 	s.paused = false
@@ -411,6 +499,7 @@ func (s *Session) Attach(c *ClientConn, sz protocol.WinSize, replayLines int) (p
 	c.enqueueFrame(protocol.MsgReplay, replay)
 	s.mu.Unlock()
 
+	c.setOuterHasKitty(hasKitty)
 	return info, nil
 }
 
@@ -428,6 +517,12 @@ func (s *Session) flushPendingQueriesLocked() {
 		reply := []byte(s.vt.DefaultDA1Reply())
 		select {
 		case s.queryReplyCh <- reply:
+		default:
+		}
+	}
+	if kittyReply := s.vt.FlushPendingKittyQuery(); kittyReply != "" {
+		select {
+		case s.queryReplyCh <- []byte(kittyReply):
 		default:
 		}
 	}
@@ -496,8 +591,10 @@ func (s *Session) Unfollow(c *ClientConn) {
 }
 
 // SetPaused pauses/unpauses live stdout streaming while the client displays the switcher UI.
-func (s *Session) SetPaused(c *ClientConn, paused bool) {
+// Returns true if the session currently has Kitty graphics that may need alt-screen clearing.
+func (s *Session) SetPaused(c *ClientConn, paused bool) bool {
 	s.mu.Lock()
+	hasKitty := s.vt.HasKittyGraphics()
 	if s.client == c {
 		if paused && !s.paused {
 			s.paused = true
@@ -513,25 +610,37 @@ func (s *Session) SetPaused(c *ClientConn, paused bool) {
 		}
 	}
 	s.mu.Unlock()
+	return hasKitty
 }
 
 // Restore resumes live streaming after canceling the switcher. If the screen did
 // not change and is on the main buffer, emits only mode restoration (zero redraw).
 // Otherwise atomically emits a full synchronized replay.
 func (s *Session) Restore(c *ClientConn, req protocol.RestoreReq) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	clearOuterKitty := c.outerHasKitty()
 
+	s.mu.Lock()
 	if s.exited {
+		s.mu.Unlock()
 		return errors.New("session has exited")
 	}
 	if s.client != c {
+		s.mu.Unlock()
 		return errors.New("client is not attached to this session")
 	}
 
-	sizeChanged := req.Size.Rows > 0 && req.Size.Cols > 0 && req.Size != s.size
+	normSize := req.Size
+	if normSize.Rows > 0 && normSize.Cols > 0 {
+		if normSize.XPixel == 0 {
+			normSize.XPixel = uint16(min(int(normSize.Cols)*s.vt.CellWidthPx(), 65535))
+		}
+		if normSize.YPixel == 0 {
+			normSize.YPixel = uint16(min(int(normSize.Rows)*s.vt.CellHeightPx(), 65535))
+		}
+	}
+	sizeChanged := normSize.Rows > 0 && normSize.Cols > 0 && normSize != s.size
 	if sizeChanged {
-		s.resizeLocked(req.Size)
+		s.resizeLocked(normSize)
 	}
 
 	needReplay := req.ForceReplay ||
@@ -545,6 +654,7 @@ func (s *Session) Restore(c *ClientConn, req protocol.RestoreReq) error {
 	s.lastSeenBell = s.vt.BellCount
 	s.lastActiveAt = time.Now()
 	info := s.infoLocked()
+	hasKitty := s.vt.HasKittyGraphics()
 
 	var payload []byte
 	if needReplay {
@@ -552,7 +662,10 @@ func (s *Session) Restore(c *ClientConn, req protocol.RestoreReq) error {
 		if lines <= 0 {
 			lines = defaultScrollback
 		}
-		payload = s.vt.BuildReplay(lines)
+		payload = s.vt.BuildReplayWithOptions(vt.ReplayOptions{
+			MaxScrollbackLines: lines,
+			ClearOuterKitty:    clearOuterKitty,
+		})
 	} else {
 		payload = s.vt.BuildModeRestore()
 	}
@@ -563,6 +676,11 @@ func (s *Session) Restore(c *ClientConn, req protocol.RestoreReq) error {
 		Session:     &info,
 	})
 	c.enqueueFrame(protocol.MsgReplay, payload)
+	s.mu.Unlock()
+
+	if needReplay {
+		c.setOuterHasKitty(hasKitty)
+	}
 	return nil
 }
 

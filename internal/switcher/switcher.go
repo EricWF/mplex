@@ -74,6 +74,7 @@ type Config struct {
 	AllowCancel      bool          // false when not returning to a currently attached session
 	PreferCreate     bool          // pre-select "+ New session" when opening unattached (e.g. second window)
 	ExitOnEsc        bool          // when AllowCancel is false and query is empty, Esc exits cleanly
+	ClearKittyAlt    bool          // clear alt-screen Kitty graphics placements on switcher open
 	RefreshInterval  time.Duration // periodic live refresh interval (0 defaults to 350ms, <0 disables)
 	InputCh          <-chan []byte
 	ResizeCh         <-chan protocol.WinSize
@@ -136,6 +137,11 @@ func Run(cfg Config) Result {
 			"\x1b[0 q" + // default cursor
 			"\x1b[0m\x1b[2J\x1b[H",
 	))
+	if cfg.ClearKittyAlt {
+		// Delete only placements visible on the alt screen without freeing image store
+		// or disturbing main-screen placements underneath.
+		_, _ = cfg.Out.Write([]byte("\x1b_Ga=d,d=a,q=2\x1b\\"))
+	}
 	defer func() {
 		// Disable switcher mouse mode cleanly before caller restores session or exits.
 		_, _ = cfg.Out.Write([]byte("\x1b[?1000l\x1b[?1006l\x1b[0m"))

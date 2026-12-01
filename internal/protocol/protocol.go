@@ -184,6 +184,7 @@ type HelloReq struct {
 	ClientID    string  `json:"client_id"`
 	Size        WinSize `json:"size"`
 	Term        string  `json:"term"`
+	TermProgram string  `json:"term_program,omitempty"`
 	ColorTerm   string  `json:"colorterm"`
 	ReplayLines int     `json:"replay_lines"`
 	Interactive bool    `json:"interactive"`
@@ -325,7 +326,8 @@ type PauseReq struct {
 }
 
 type PauseResp struct {
-	Error string `json:"error,omitempty"`
+	HasKittyGraphics bool   `json:"has_kitty_graphics,omitempty"`
+	Error            string `json:"error,omitempty"`
 }
 
 type CaptureReq struct {

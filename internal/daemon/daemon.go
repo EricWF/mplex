@@ -15,9 +15,23 @@ import (
 	"unicode"
 
 	"github.com/EricWF/mplex/internal/protocol"
+	"github.com/EricWF/mplex/internal/vt"
 )
 
 const maxClientQueueBytes = 32 * 1024 * 1024
+
+type outerTermProfile struct {
+	caps            vt.GraphicsCaps
+	capsCertain     bool
+	cellW           int
+	cellH           int
+	cachedDA1       string
+	cachedDA2       string
+	cachedXTVersion string
+	cachedOSC10     string
+	cachedOSC11     string
+	snoopedKittyOK  bool
+}
 
 // Daemon manages all persistent sessions and client Unix socket connections.
 type Daemon struct {
@@ -28,6 +42,7 @@ type Daemon struct {
 	mu          sync.RWMutex
 	sessions    map[string]*Session
 	clients     map[string]*ClientConn
+	outer       outerTermProfile
 	hadSession  bool
 	nextSessNum uint64
 	nextCliNum  uint64
@@ -54,7 +69,86 @@ func New(socketPath string) *Daemon {
 		socketPath: socketPath,
 		sessions:   make(map[string]*Session),
 		clients:    make(map[string]*ClientConn),
+		outer: outerTermProfile{
+			caps: vt.DefaultGraphicsCaps(),
+		},
 	}
+}
+
+func (d *Daemon) snapshotOuterProfile() outerTermProfile {
+	d.mu.RLock()
+	p := d.outer
+	d.mu.RUnlock()
+	return p
+}
+
+func (d *Daemon) observeClientHello(req protocol.HelloReq) {
+	if !req.Interactive {
+		return
+	}
+	caps, certain := vt.DetectGraphicsCaps(req.Term, req.TermProgram, nil)
+	d.mu.Lock()
+	if req.Size.XPixel > 0 && req.Size.Cols > 0 {
+		if cw := int(req.Size.XPixel) / int(req.Size.Cols); cw > 0 {
+			d.outer.cellW = cw
+		}
+	}
+	if req.Size.YPixel > 0 && req.Size.Rows > 0 {
+		if ch := int(req.Size.YPixel) / int(req.Size.Rows); ch > 0 {
+			d.outer.cellH = ch
+		}
+	}
+	if certain {
+		d.outer.caps = caps
+		d.outer.capsCertain = true
+	}
+	d.mu.Unlock()
+}
+
+func (d *Daemon) observeClientResize(sz protocol.WinSize) {
+	if sz.XPixel == 0 || sz.YPixel == 0 || sz.Cols == 0 || sz.Rows == 0 {
+		return
+	}
+	cw := int(sz.XPixel) / int(sz.Cols)
+	ch := int(sz.YPixel) / int(sz.Rows)
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+	d.mu.Lock()
+	d.outer.cellW = cw
+	d.outer.cellH = ch
+	d.mu.Unlock()
+}
+
+func (d *Daemon) observeSnoopedProfile(p outerTermProfile) {
+	d.mu.Lock()
+	if p.cachedDA1 != "" {
+		d.outer.cachedDA1 = p.cachedDA1
+		d.outer.caps.Sixel = p.caps.Sixel
+	}
+	if p.cachedDA2 != "" {
+		d.outer.cachedDA2 = p.cachedDA2
+	}
+	if p.cachedXTVersion != "" {
+		d.outer.cachedXTVersion = p.cachedXTVersion
+	}
+	if p.cachedOSC10 != "" {
+		d.outer.cachedOSC10 = p.cachedOSC10
+	}
+	if p.cachedOSC11 != "" {
+		d.outer.cachedOSC11 = p.cachedOSC11
+	}
+	if p.cellW > 0 {
+		d.outer.cellW = p.cellW
+	}
+	if p.cellH > 0 {
+		d.outer.cellH = p.cellH
+	}
+	if p.snoopedKittyOK {
+		d.outer.snoopedKittyOK = true
+		d.outer.caps.Kitty = true
+	}
+	d.mu.Unlock()
 }
 
 // Start creates the Unix socket and accepts client connections until Close is called.
@@ -319,6 +413,7 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 	case protocol.MsgResize:
 		if sz, err := protocol.DecodeResize(frame.Payload); err == nil {
 			c.setSize(sz)
+			d.observeClientResize(sz)
 			if sess := c.currentSession(); sess != nil {
 				sess.Resize(sz)
 			}
@@ -331,6 +426,7 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			return
 		}
 		c.setHello(req)
+		d.observeClientHello(req)
 		c.enqueueJSON(protocol.MsgHelloResp, protocol.HelloResp{ClientID: c.id})
 
 	case protocol.MsgListReq:
@@ -422,10 +518,13 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 	case protocol.MsgPauseReq:
 		var req protocol.PauseReq
 		_ = protocol.DecodeJSON(frame.Payload, &req)
+		hasKitty := c.outerHasKitty()
 		if sess := c.currentSession(); sess != nil {
-			sess.SetPaused(c, req.Paused)
+			if sess.SetPaused(c, req.Paused) {
+				hasKitty = true
+			}
 		}
-		c.enqueueJSON(protocol.MsgPauseResp, protocol.PauseResp{})
+		c.enqueueJSON(protocol.MsgPauseResp, protocol.PauseResp{HasKittyGraphics: hasKitty})
 
 	case protocol.MsgRestoreReq:
 		var req protocol.RestoreReq
@@ -655,12 +754,13 @@ type ClientConn struct {
 	id   string
 	conn net.Conn
 
-	stateMu     sync.Mutex
-	sess        *Session
-	followed    *Session
-	interactive bool
-	size        protocol.WinSize
-	lastAct     time.Time
+	stateMu        sync.Mutex
+	sess           *Session
+	followed       *Session
+	interactive    bool
+	size           protocol.WinSize
+	lastAct        time.Time
+	outerKittyUsed bool
 
 	writeMu    sync.Mutex
 	writeCond  *sync.Cond
@@ -712,6 +812,19 @@ func (c *ClientConn) setSize(sz protocol.WinSize) {
 	c.stateMu.Lock()
 	c.size = sz
 	c.lastAct = time.Now()
+	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) outerHasKitty() bool {
+	c.stateMu.Lock()
+	v := c.outerKittyUsed
+	c.stateMu.Unlock()
+	return v
+}
+
+func (c *ClientConn) setOuterHasKitty(v bool) {
+	c.stateMu.Lock()
+	c.outerKittyUsed = v
 	c.stateMu.Unlock()
 }
 

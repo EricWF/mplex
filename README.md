@@ -1,15 +1,15 @@
 # mplex
 
-A terminal multiplexer engineered to **act identically to a bare, native terminal** — preserving your terminal emulator's native scrollback, mouse selection, trackpad scrolling, copy/paste, OSC 52 clipboard, Kitty keyboard protocol, hyperlinks, and truecolor — while adding persistent sessions and a fast, fzf-style interactive session switcher.
+A terminal multiplexer engineered to **act identically to a bare, native terminal** — preserving your terminal emulator's native scrollback, mouse selection, trackpad scrolling, copy/paste, OSC 52 clipboard, Kitty keyboard protocol, **Kitty / Sixel / iTerm2 inline graphics**, hyperlinks, and truecolor — while adding persistent sessions and a fast, fzf-style interactive session switcher.
 
 ## How It Works
 
 Unlike `tmux` and `screen` (which run inside the alternate screen buffer and rewrite terminal output through a virtual pane grid), `mplex` uses a **Transparent Passthrough + Shadow VT** architecture:
 
-1. **Live data path (while attached):** Your outer terminal stays on its **main screen buffer**. Raw bytes flow straight between your outer terminal and the active session's PTY — no `TERM` translation, no hijacked mouse, no broken scrollback.
-2. **Shadow VT state tracker (in the background daemon):** Every session's PTY output is passively mirrored into a full VT500/xterm/Kitty state machine tracking scrollback (with soft-wrap reflow), main & alternate screens, SGR/truecolor/undercurls, OSC 8 hyperlinks, window titles, mouse modes, bracketed paste, cursor style, and Kitty keyboard stacks.
-3. **Atomic session switching:** When you switch sessions, `mplex` emits a single synchronized-output frame (`\x1b[?2026h`…`\x1b[?2026l`) that cleanly resets outer modes, clears outer scrollback (`\x1b[3J`), **repopulates your outer terminal's native scrollback buffer** with the target session's scrollback, paints the main screen (and alt screen on top if running `vim`/`htop`/etc.), and restores exact active modes.
-4. **Detached query responder:** When a session has no client attached, the daemon answers terminal queries (`DSR`, `DA1/DA2`, `DECRQM`, Kitty keyboard query, snooped `OSC 10/11`) so backgrounded apps never stall.
+1. **Live data path (while attached):** Your outer terminal stays on its **main screen buffer**. Raw bytes flow straight between your outer terminal and the active session's PTY — no `TERM` translation, no hijacked mouse, no broken scrollback, and zero-overhead native graphics passthrough.
+2. **Shadow VT state tracker (in the background daemon):** Every session's PTY output is passively mirrored into a full VT500/xterm/Kitty state machine tracking scrollback (with soft-wrap reflow), main & alternate screens, **Kitty graphics (direct/file/temp-file/shm, chunked transfers, Unicode placeholders, relative placements, animations), Sixel, and iTerm2 (`OSC 1337`) inline images**, SGR/truecolor/undercurls, OSC 8 hyperlinks, window titles, mouse modes, bracketed paste, cursor style, and Kitty keyboard stacks.
+3. **Atomic session switching:** When you switch sessions, `mplex` emits a single synchronized-output frame (`\x1b[?2026h`…`\x1b[?2026l`) that cleanly resets outer modes (and clears prior Kitty graphics without leaking APCs to non-Kitty terminals), clears outer scrollback (`\x1b[3J`), **repopulates your outer terminal's native scrollback buffer and inline images** with the target session's state, paints the main screen (and alt screen on top if running `vim`/`htop`/`yazi`/etc.), and restores exact active modes.
+4. **Detached query responder:** When a session has no client attached (or the switcher is open), the daemon answers terminal and graphics capability queries (`DSR`, `DA1/DA2`, `XTVERSION`, `DECRQM`, Kitty keyboard & Kitty graphics `a=q`/acks, `XTSMGRAPHICS`, `XTWINOPS 14t/16t/18t`, `OSC 1337 ReportCellSize`, and snooped `OSC 10/11`) with accurate pixel geometry so backgrounded image apps never stall or misdetect capabilities.
 
 ## Installing & Building
 

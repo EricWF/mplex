@@ -63,6 +63,11 @@ type Screen struct {
 
 	// Kitty keyboard protocol stack (maintained independently for main & alt screens).
 	KittyStack []uint32
+
+	// Global line index of Scrollback[0] (or Lines[0] when Scrollback is empty),
+	// used to anchor image placements stably across scrolling and reflow.
+	BaseLine int64
+	Graphics ScreenGraphics
 }
 
 func newScreen(rows, cols, maxScrollback int) *Screen {
@@ -110,6 +115,8 @@ func (s *Screen) reset(rows, cols int) {
 	s.TabStops = makeDefaultTabStops(cols)
 	s.Saved = SavedCursor{}
 	s.KittyStack = s.KittyStack[:0]
+	s.BaseLine = 0
+	s.Graphics.clear()
 }
 
 func (s *Screen) pushScrollback(line Line) {
@@ -128,6 +135,8 @@ func (s *Screen) pushScrollback(line Line) {
 			s.Scrollback[i] = Line{}
 		}
 		s.Scrollback = s.Scrollback[:len(s.Scrollback)-drop]
+		s.BaseLine += int64(drop)
+		s.Graphics.pruneBefore(s.BaseLine)
 	}
 	s.Scrollback = append(s.Scrollback, line)
 }
@@ -152,6 +161,9 @@ func (s *Screen) scrollUp(top, bottom, n int, bg Color) {
 		for i := 0; i < n; i++ {
 			s.pushScrollback(s.Lines[i])
 		}
+	} else {
+		visTopAbs := s.BaseLine + int64(len(s.Scrollback))
+		s.Graphics.shiftRegion(visTopAbs+int64(top), visTopAbs+int64(bottom), -int64(n))
 	}
 	copy(s.Lines[top:bottom-n+1], s.Lines[top+n:bottom+1])
 	for r := bottom - n + 1; r <= bottom; r++ {
@@ -174,6 +186,8 @@ func (s *Screen) scrollDown(top, bottom, n int, bg Color) {
 	if n > regionH {
 		n = regionH
 	}
+	visTopAbs := s.BaseLine + int64(len(s.Scrollback))
+	s.Graphics.shiftRegion(visTopAbs+int64(top), visTopAbs+int64(bottom), int64(n))
 	copy(s.Lines[top+n:bottom+1], s.Lines[top:bottom-n+1])
 	for r := top; r < top+n; r++ {
 		s.Lines[r] = makeBlankLine(s.Cols, bg, 0)
@@ -225,6 +239,11 @@ func (s *Screen) ResizeNoReflow(newRows, newCols int) {
 		s.CursorCol = newCols - 1
 	}
 	s.PendingWrap = false
+	// Drop alt-screen non-virtual placements anchored completely below the resized viewport.
+	if !s.Graphics.empty() {
+		limit := s.BaseLine + int64(len(s.Scrollback)+newRows)
+		s.Graphics.pruneAnchorAtOrAfter(limit)
+	}
 }
 
 func resizeLineCells(line Line, newCols int) Line {
@@ -264,7 +283,7 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 		return
 	}
 
-	// Combine scrollback + visible rows up to the last non-empty row (or cursor row).
+	// Combine scrollback + visible rows up to the last non-empty row (or cursor/image row).
 	lastContentRow := s.CursorRow
 	for r := s.Rows - 1; r > lastContentRow; r-- {
 		if s.Lines[r].trimmedLen() > 0 || s.Lines[r].Wrapped {
@@ -272,11 +291,22 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 			break
 		}
 	}
+	if maxImgAbs, ok := s.Graphics.maxAbsRow(); ok {
+		visTop := s.BaseLine + int64(len(s.Scrollback))
+		if imgVis := int(maxImgAbs - visTop); imgVis > lastContentRow {
+			if imgVis >= s.Rows {
+				imgVis = s.Rows - 1
+			}
+			lastContentRow = imgVis
+		}
+	}
 
 	totalSrc := len(s.Scrollback) + lastContentRow + 1
 	srcLines := make([]Line, 0, totalSrc)
 	srcLines = append(srcLines, s.Scrollback...)
 	srcLines = append(srcLines, s.Lines[:lastContentRow+1]...)
+	lineRowMap := make([]int, len(srcLines))
+	oldBase := s.BaseLine
 
 	cursorSrcLine := len(s.Scrollback) + s.CursorRow
 	cursorSrcCol := s.CursorCol
@@ -298,8 +328,10 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 
 		// Collect cells for logical line [i..j] and track cursor cell offset if inside.
 		var logical []Cell
+		srcOffsets := make([]int, j-i+1)
 		cursorOffset := -1
 		for k := i; k <= j; k++ {
+			srcOffsets[k-i] = len(logical)
 			line := srcLines[k]
 			var end int
 			if k < j {
@@ -331,6 +363,9 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 
 		// Wrap logical cells into rows of width newCols.
 		if len(logical) == 0 {
+			for k := i; k <= j; k++ {
+				lineRowMap[k] = len(reflowed)
+			}
 			if cursorOffset >= 0 {
 				newCursorGlobalRow = len(reflowed)
 				newCursorCol = 0
@@ -340,6 +375,7 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 		} else {
 			curLine := makeBlankLine(newCols, Color{}, 0)
 			col := 0
+			srcIdx := 0
 			for idx := 0; idx < len(logical); idx++ {
 				cell := logical[idx]
 				if cell.Width == 0 {
@@ -360,6 +396,10 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 					curLine = makeBlankLine(newCols, Color{}, 0)
 					col = 0
 				}
+				for srcIdx < len(srcOffsets) && srcOffsets[srcIdx] <= idx {
+					lineRowMap[i+srcIdx] = len(reflowed)
+					srcIdx++
+				}
 				if cursorOffset == idx {
 					newCursorGlobalRow = len(reflowed)
 					newCursorCol = col
@@ -370,6 +410,10 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 					curLine.Cells[col+1] = Cell{Rune: 0, Width: 0, Style: cell.Style}
 				}
 				col += w
+			}
+			for srcIdx < len(srcOffsets) {
+				lineRowMap[i+srcIdx] = len(reflowed)
+				srcIdx++
 			}
 			if cursorOffset >= len(logical) {
 				if col >= newCols {
@@ -389,6 +433,8 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 	}
 
 	// Split reflowed lines into new Scrollback and visible Lines (len == newRows).
+	reflowedLen := len(reflowed)
+	trim := 0
 	if len(reflowed) <= newRows {
 		s.Scrollback = s.Scrollback[:0]
 		s.Lines = make([]Line, newRows)
@@ -403,10 +449,11 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 	} else {
 		sbCount := len(reflowed) - newRows
 		if sbCount > s.MaxScrollback {
-			trim := sbCount - s.MaxScrollback
+			trim = sbCount - s.MaxScrollback
 			reflowed = reflowed[trim:]
 			sbCount = s.MaxScrollback
 			newCursorGlobalRow -= trim
+			s.BaseLine += int64(trim)
 		}
 		s.Scrollback = make([]Line, sbCount)
 		copy(s.Scrollback, reflowed[:sbCount])
@@ -416,6 +463,9 @@ func (s *Screen) ResizeReflow(newRows, newCols int) {
 			s.CursorRow = newCursorGlobalRow - sbCount
 			s.CursorCol = newCursorCol
 		}
+	}
+	if !s.Graphics.empty() {
+		s.Graphics.remapRows(oldBase, s.BaseLine, lineRowMap, reflowedLen, trim)
 	}
 
 	s.Rows = newRows
@@ -460,9 +510,20 @@ func (s *Screen) resizeHeightOnly(newRows int) {
 		s.Lines = newLines
 	} else {
 		shrink := s.Rows - newRows
-		// Trim blank lines below cursor first, then push top rows to scrollback.
+		// Trim blank lines below cursor (and below any active image placement) first,
+		// then push top rows to scrollback.
+		minKeepRow := s.CursorRow
+		if maxImgAbs, ok := s.Graphics.maxAbsRow(); ok {
+			visTop := s.BaseLine + int64(len(s.Scrollback))
+			if imgVis := int(maxImgAbs - visTop); imgVis > minKeepRow {
+				if imgVis >= s.Rows {
+					imgVis = s.Rows - 1
+				}
+				minKeepRow = imgVis
+			}
+		}
 		trailingBlank := 0
-		for r := s.Rows - 1; r > s.CursorRow && trailingBlank < shrink; r-- {
+		for r := s.Rows - 1; r > minKeepRow && trailingBlank < shrink; r-- {
 			if s.Lines[r].trimmedLen() == 0 && !s.Lines[r].Wrapped {
 				trailingBlank++
 			} else {

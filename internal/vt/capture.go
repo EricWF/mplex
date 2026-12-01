@@ -84,12 +84,14 @@ func (t *Terminal) renderCapturedRun(run []Line, ansi bool) string {
 					continue
 				}
 				ch := cell.Rune
-				if ch == 0 {
+				extra := cell.Extra
+				if ch == 0 || ch == kittyPlaceholderRune {
 					ch = ' '
+					extra = ""
 				}
 				b.WriteRune(ch)
-				if cell.Extra != "" {
-					b.WriteString(cell.Extra)
+				if extra != "" {
+					b.WriteString(extra)
 				}
 			}
 		}
@@ -120,12 +122,14 @@ func (t *Terminal) renderCapturedRun(run []Line, ansi bool) string {
 				curStyle = st
 			}
 			ch := cell.Rune
-			if ch == 0 {
+			extra := cell.Extra
+			if ch == 0 || ch == kittyPlaceholderRune {
 				ch = ' '
+				extra = ""
 			}
 			buf.WriteRune(ch)
-			if cell.Extra != "" {
-				buf.WriteString(cell.Extra)
+			if extra != "" {
+				buf.WriteString(extra)
 			}
 		}
 	}
