@@ -699,11 +699,12 @@ func TestSessionExitWithBackgroundDescendantHoldingPTY(t *testing.T) {
 		t.Fatalf("hello: %v", err)
 	}
 
-	// Start a shell that spawns a background sleep holding the slave PTY fd open,
-	// prints final output, and exits immediately with code 7.
+	// Start a shell that signals readiness, waits for a trigger after we attach,
+	// then spawns a background sleep holding the slave PTY fd open, prints final
+	// output, and exits immediately with code 7.
 	sess, err := rc.Create(protocol.CreateReq{
 		Name: "bgtest",
-		Cmd:  []string{"/bin/sh", "-c", "sleep 30 & echo FINAL_OUTPUT_BEFORE_EXIT; exit 7"},
+		Cmd:  []string{"/bin/sh", "-c", "echo READY_BG; read -r _; sleep 30 & echo FINAL_OUTPUT_BEFORE_EXIT; exit 7"},
 		Size: sz,
 	})
 	if err != nil {
@@ -711,6 +712,12 @@ func TestSessionExitWithBackgroundDescendantHoldingPTY(t *testing.T) {
 	}
 	if _, err := rc.Attach(protocol.AttachReq{Target: sess.ID, Size: sz, ReplayLines: 200}); err != nil {
 		t.Fatalf("attach: %v", err)
+	}
+	waitFor(t, 2*time.Second, "bgtest ready", func() bool {
+		return outer.screenContains("READY_BG")
+	})
+	if err := rc.SendStdin([]byte("go\n")); err != nil {
+		t.Fatalf("SendStdin trigger: %v", err)
 	}
 
 	// Session MUST emit MsgSessionExited promptly (not hang for 30s!) and already
