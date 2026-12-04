@@ -278,7 +278,10 @@ func (d *Daemon) listSessions() []protocol.SessionInfo {
 		if !infos[i].LastActiveAt.Equal(infos[j].LastActiveAt) {
 			return infos[i].LastActiveAt.After(infos[j].LastActiveAt)
 		}
-		return infos[i].CreatedAt.Before(infos[j].CreatedAt)
+		if !infos[i].CreatedAt.Equal(infos[j].CreatedAt) {
+			return infos[i].CreatedAt.Before(infos[j].CreatedAt)
+		}
+		return infos[i].ID < infos[j].ID
 	})
 	return infos
 }

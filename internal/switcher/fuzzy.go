@@ -17,7 +17,8 @@ type FuzzyResult struct {
 
 // FilterSessions performs fzf-style multi-token fuzzy matching against sessions.
 // Each whitespace-separated query token must match somewhere across the session's
-// name, foreground command, cwd, or window title. Matches in Name score highest.
+// name, foreground command, cwd, or window title. Matches in Name score highest,
+// and equal-score ties preserve the input session order.
 func FilterSessions(sessions []protocol.SessionInfo, query string) []FuzzyResult {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -96,10 +97,7 @@ func FilterSessions(sessions []protocol.SessionInfo, query string) []FuzzyResult
 	}
 
 	sort.SliceStable(results, func(i, j int) bool {
-		if results[i].Score != results[j].Score {
-			return results[i].Score > results[j].Score
-		}
-		return results[i].Session.LastActiveAt.After(results[j].Session.LastActiveAt)
+		return results[i].Score > results[j].Score
 	})
 
 	return results

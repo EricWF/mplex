@@ -199,9 +199,11 @@ func Run(cfg Config) Result {
 			if msg != "" {
 				st.notice = msg
 			}
+			prevID, prevIsCreate := st.selectionSnapshot()
 			st.previewCache = make(map[string]previewCacheEntry)
 			st.reloadSessions()
-			st.rebuildEntries()
+			st.rebuildEntriesPreservingOrder()
+			st.restoreSelection(prevID, prevIsCreate)
 			st.syncSelectionScroll()
 			st.ensurePreview()
 			st.render()
@@ -226,19 +228,14 @@ func Run(cfg Config) Result {
 				if ev.Notice != "" {
 					st.notice = ev.Notice
 				}
-				prevIsCreate := false
-				prevID := ""
-				if st.selected >= 0 && st.selected < len(st.entries) {
-					prevIsCreate = st.entries[st.selected].isCreate
-					if !prevIsCreate {
-						prevID = st.entries[st.selected].result.Session.ID
-					}
-				}
+				prevID, prevIsCreate := st.selectionSnapshot()
 				st.previewCache = make(map[string]previewCacheEntry)
 				st.reloadSessions()
-				st.rebuildEntries()
+				st.rebuildEntriesPreservingOrder()
 				if prevID != "" && prevID != lostID {
 					st.restoreSelection(prevID, prevIsCreate)
+				} else if prevIsCreate {
+					st.restoreSelection("", true)
 				} else if len(st.query) == 0 {
 					st.selectInitial()
 				}
@@ -249,9 +246,11 @@ func Run(cfg Config) Result {
 				if ev.Notice != "" {
 					st.notice = ev.Notice
 				}
+				prevID, prevIsCreate := st.selectionSnapshot()
 				st.previewCache = make(map[string]previewCacheEntry)
 				st.reloadSessions()
-				st.rebuildEntries()
+				st.rebuildEntriesPreservingOrder()
+				st.restoreSelection(prevID, prevIsCreate)
 				st.syncSelectionScroll()
 				st.ensurePreview()
 				st.render()
@@ -282,10 +281,11 @@ type state struct {
 	rows    int
 	cols    int
 
-	sessions []protocol.SessionInfo
-	entries  []listEntry
-	selected int
-	scroll   int
+	sessions    []protocol.SessionInfo
+	pinnedOrder []string // stable session ID order captured when switcher opens
+	entries     []listEntry
+	selected    int
+	scroll      int
 
 	query     []rune
 	cursorPos int
@@ -312,7 +312,70 @@ func (st *state) reloadSessions() {
 		st.notice = "error: " + err.Error()
 		return
 	}
-	st.sessions = list
+	st.sessions = st.mergeSessions(list)
+}
+
+// mergeSessions reconciles a freshly fetched session list into the switcher's
+// pinned display order. On the first non-empty fetch it preserves the daemon's
+// active-first order; on subsequent refreshes existing sessions update in place
+// without moving, exited sessions are removed, and newly created sessions are
+// appended at the end so rows already on screen never shift under the user.
+func (st *state) mergeSessions(list []protocol.SessionInfo) []protocol.SessionInfo {
+	if len(st.pinnedOrder) == 0 {
+		merged := make([]protocol.SessionInfo, len(list))
+		copy(merged, list)
+		st.pinnedOrder = make([]string, len(list))
+		for i, s := range list {
+			st.pinnedOrder[i] = s.ID
+		}
+		return merged
+	}
+
+	byID := make(map[string]protocol.SessionInfo, len(list))
+	for _, s := range list {
+		byID[s.ID] = s
+	}
+
+	merged := make([]protocol.SessionInfo, 0, len(list))
+	nextOrder := make([]string, 0, len(list))
+	seen := make(map[string]struct{}, len(list))
+
+	for _, id := range st.pinnedOrder {
+		if s, ok := byID[id]; ok {
+			merged = append(merged, s)
+			nextOrder = append(nextOrder, id)
+			seen[id] = struct{}{}
+		}
+	}
+	for _, s := range list {
+		if _, ok := seen[s.ID]; ok {
+			continue
+		}
+		merged = append(merged, s)
+		nextOrder = append(nextOrder, s.ID)
+		seen[s.ID] = struct{}{}
+	}
+
+	st.pinnedOrder = nextOrder
+	return merged
+}
+
+func (st *state) syncEntrySessions(sessions []protocol.SessionInfo) {
+	if len(st.entries) == 0 || len(sessions) == 0 {
+		return
+	}
+	byID := make(map[string]protocol.SessionInfo, len(sessions))
+	for _, s := range sessions {
+		byID[s.ID] = s
+	}
+	for i := range st.entries {
+		if st.entries[i].isCreate {
+			continue
+		}
+		if s, ok := byID[st.entries[i].result.Session.ID]; ok {
+			st.entries[i].result.Session = s
+		}
+	}
 }
 
 func (st *state) selectInitial() {
@@ -376,20 +439,74 @@ func (st *state) rebuildEntries() {
 		entries = append(entries, listEntry{result: r})
 	}
 
+	entries = appendCreateEntry(entries, q, exactMatch)
+	st.applyEntries(entries)
+}
+
+// rebuildEntriesPreservingOrder refreshes entry metadata and membership for the
+// current query without reordering rows that are already visible on screen.
+func (st *state) rebuildEntriesPreservingOrder() {
+	if len(st.entries) == 0 {
+		st.rebuildEntries()
+		return
+	}
+
+	q := strings.TrimSpace(string(st.query))
+	filtered := FilterSessions(st.sessions, q)
+
+	byID := make(map[string]FuzzyResult, len(filtered))
+	exactMatch := false
+	for _, r := range filtered {
+		if q != "" && strings.EqualFold(r.Session.Name, q) {
+			exactMatch = true
+		}
+		byID[r.Session.ID] = r
+	}
+
+	entries := make([]listEntry, 0, len(filtered)+1)
+	seen := make(map[string]struct{}, len(filtered))
+
+	for _, prev := range st.entries {
+		if prev.isCreate {
+			continue
+		}
+		id := prev.result.Session.ID
+		if r, ok := byID[id]; ok {
+			entries = append(entries, listEntry{result: r})
+			seen[id] = struct{}{}
+		}
+	}
+	for _, r := range filtered {
+		if _, ok := seen[r.Session.ID]; ok {
+			continue
+		}
+		entries = append(entries, listEntry{result: r})
+		seen[r.Session.ID] = struct{}{}
+	}
+
+	entries = appendCreateEntry(entries, q, exactMatch)
+	st.applyEntries(entries)
+}
+
+func appendCreateEntry(entries []listEntry, q string, exactMatch bool) []listEntry {
 	if q == "" {
-		entries = append(entries, listEntry{
+		return append(entries, listEntry{
 			isCreate:  true,
 			createLbl: "+ New session",
 			createVal: "",
 		})
-	} else if !exactMatch {
-		entries = append(entries, listEntry{
+	}
+	if !exactMatch {
+		return append(entries, listEntry{
 			isCreate:  true,
 			createLbl: fmt.Sprintf("+ Create new session %q", q),
 			createVal: q,
 		})
 	}
+	return entries
+}
 
+func (st *state) applyEntries(entries []listEntry) {
 	st.entries = entries
 	if st.selected >= len(st.entries) {
 		st.selected = len(st.entries) - 1
@@ -416,6 +533,9 @@ func (st *state) adjustScroll() {
 	}
 	if st.selected >= st.scroll+vh {
 		st.scroll = st.selected - vh + 1
+	}
+	if maxScroll := len(st.entries) - vh; st.scroll > maxScroll {
+		st.scroll = maxScroll
 	}
 	if st.scroll < 0 {
 		st.scroll = 0
@@ -461,6 +581,17 @@ func (st *state) syncSelectionScroll() {
 		st.selectedSessionID = curID
 		st.previewScroll = 0
 	}
+}
+
+func (st *state) selectionSnapshot() (prevID string, prevIsCreate bool) {
+	if st.selected < 0 || st.selected >= len(st.entries) {
+		return "", false
+	}
+	e := st.entries[st.selected]
+	if e.isCreate {
+		return "", true
+	}
+	return e.result.Session.ID, false
 }
 
 func (st *state) restoreSelection(prevID string, prevIsCreate bool) {
@@ -553,22 +684,19 @@ func (st *state) ensurePreview() {
 func (st *state) liveRefresh() bool {
 	changed := false
 
-	prevIsCreate := false
-	prevID := ""
-	if st.selected >= 0 && st.selected < len(st.entries) {
-		prevIsCreate = st.entries[st.selected].isCreate
-		if !prevIsCreate {
-			prevID = st.entries[st.selected].result.Session.ID
-		}
-	}
+	prevID, prevIsCreate := st.selectionSnapshot()
 
 	if st.cfg.Callbacks.ListSessions != nil {
 		if list, err := st.cfg.Callbacks.ListSessions(); err == nil {
-			if !sessionsEqualForUI(st.sessions, list) {
-				st.sessions = list
-				st.rebuildEntries()
+			merged := st.mergeSessions(list)
+			if !sessionsEqualForUI(st.sessions, merged) {
+				st.sessions = merged
+				st.rebuildEntriesPreservingOrder()
 				st.restoreSelection(prevID, prevIsCreate)
 				changed = true
+			} else {
+				st.sessions = merged
+				st.syncEntrySessions(merged)
 			}
 		}
 	}
@@ -924,7 +1052,7 @@ func (st *state) handleRune(r rune) (Result, bool) {
 						st.cfg.CurrentSessionID = ""
 					}
 					st.reloadSessions()
-					st.rebuildEntries()
+					st.rebuildEntriesPreservingOrder()
 				}
 			}
 		default:
@@ -1127,9 +1255,11 @@ func (st *state) commitRename() {
 		if _, err := st.cfg.Callbacks.Rename(st.renameTarget.ID, newName); err != nil {
 			st.notice = "rename failed: " + err.Error()
 		} else {
+			prevID, prevIsCreate := st.selectionSnapshot()
 			st.notice = fmt.Sprintf("Renamed to %q", newName)
 			st.reloadSessions()
 			st.rebuildEntries()
+			st.restoreSelection(prevID, prevIsCreate)
 		}
 	}
 }

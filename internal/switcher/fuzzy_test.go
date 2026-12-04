@@ -37,3 +37,19 @@ func TestFilterSessionsRankingAndTokens(t *testing.T) {
 		t.Fatalf("subsequence filter failed: %+v", res3)
 	}
 }
+
+func TestFilterSessionsPreservesInputOrderOnScoreTies(t *testing.T) {
+	now := time.Now()
+	// Both sessions have identical fuzzy scores for "work", but s2 has a newer
+	// LastActiveAt. FilterSessions must preserve the caller's input order so
+	// live activity updates don't reshuffle equal-scoring matches.
+	sessions := []protocol.SessionInfo{
+		{ID: "s1", Name: "work-a", LastActiveAt: now.Add(-5 * time.Minute)},
+		{ID: "s2", Name: "work-b", LastActiveAt: now},
+	}
+
+	res := FilterSessions(sessions, "work")
+	if len(res) != 2 || res[0].Session.ID != "s1" || res[1].Session.ID != "s2" {
+		t.Fatalf("expected input order [s1, s2] to be preserved on equal scores, got %+v", res)
+	}
+}

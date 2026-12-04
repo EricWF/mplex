@@ -518,3 +518,452 @@ func TestSwitcherAsyncExternalEvents(t *testing.T) {
 		t.Fatalf("switcher did not exit on EventDaemonClosed")
 	}
 }
+
+func entrySessionIDs(entries []listEntry) []string {
+	var ids []string
+	for _, e := range entries {
+		if !e.isCreate {
+			ids = append(ids, e.result.Session.ID)
+		}
+	}
+	return ids
+}
+
+func assertIDOrder(t *testing.T, got, want []string, ctx string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: got %v, want %v", ctx, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s: got %v, want %v", ctx, got, want)
+		}
+	}
+}
+
+func TestSwitcherStableOrderAcrossLiveRefreshes(t *testing.T) {
+	now := time.Now()
+	curList := []protocol.SessionInfo{
+		{ID: "s1", Name: "agent-a", LastActiveAt: now},
+		{ID: "s2", Name: "agent-b", LastActiveAt: now.Add(-1 * time.Second)},
+		{ID: "s3", Name: "tests", LastActiveAt: now.Add(-2 * time.Minute)},
+	}
+
+	var out bytes.Buffer
+	st := &state{
+		cfg: Config{
+			CurrentSessionID: "s1",
+			Rows:             24,
+			Cols:             100,
+			AllowCancel:      true,
+			Out:              &out,
+			Callbacks: Callbacks{
+				ListSessions: func() ([]protocol.SessionInfo, error) {
+					cp := make([]protocol.SessionInfo, len(curList))
+					copy(cp, curList)
+					return cp, nil
+				},
+			},
+		},
+		rows:         24,
+		cols:         100,
+		previewCache: make(map[string]previewCacheEntry),
+	}
+
+	// Initial open populates active-first order from daemon.
+	st.reloadSessions()
+	st.rebuildEntries()
+	st.selectInitial()
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2", "s3"}, "initial order")
+
+	// Move highlight to s2 (index 1).
+	st.moveSelection(1)
+	if st.currentSelectedID() != "s2" || st.selected != 1 {
+		t.Fatalf("expected s2 selected at index 1, got id=%q idx=%d", st.currentSelectedID(), st.selected)
+	}
+
+	// Daemon re-sorts because s2 produced output (still within "now" age bucket):
+	// order must NOT jump and liveRefresh must report no UI change.
+	curList = []protocol.SessionInfo{
+		{ID: "s2", Name: "agent-b", LastActiveAt: time.Now()},
+		{ID: "s1", Name: "agent-a", LastActiveAt: now},
+		{ID: "s3", Name: "tests", LastActiveAt: now.Add(-2 * time.Minute)},
+	}
+	if changed := st.liveRefresh(); changed {
+		t.Fatalf("expected no UI change when only daemon order and sub-10s timestamp changed")
+	}
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2", "s3"}, "after order flip")
+	if st.currentSelectedID() != "s2" || st.selected != 1 {
+		t.Fatalf("selection moved unexpectedly: id=%q idx=%d", st.currentSelectedID(), st.selected)
+	}
+
+	// s3 becomes active with a bell & unread output -> daemon puts s3 first,
+	// but switcher updates s3's metadata IN PLACE at index 2 without moving it.
+	curList = []protocol.SessionInfo{
+		{ID: "s3", Name: "tests", FgCommand: "pytest", UnreadOutput: true, HasBell: true, LastActiveAt: time.Now()},
+		{ID: "s2", Name: "agent-b", LastActiveAt: time.Now()},
+		{ID: "s1", Name: "agent-a", LastActiveAt: now},
+	}
+	if changed := st.liveRefresh(); !changed {
+		t.Fatalf("expected UI change when s3 bell/unread/fg_command updated")
+	}
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2", "s3"}, "after s3 activity")
+	if !st.entries[2].result.Session.HasBell || st.entries[2].result.Session.FgCommand != "pytest" {
+		t.Fatalf("expected s3 metadata updated in place, got %+v", st.entries[2].result.Session)
+	}
+	if st.currentSelectedID() != "s2" || st.selected != 1 {
+		t.Fatalf("selection should remain on s2 at index 1, got id=%q idx=%d", st.currentSelectedID(), st.selected)
+	}
+
+	// Brand-new session s4 is created externally (daemon puts it first as newest):
+	// it must append at the end (index 3, right above "+ New session") so rows 0..2 never shift!
+	curList = []protocol.SessionInfo{
+		{ID: "s4", Name: "worker", LastActiveAt: time.Now()},
+		{ID: "s3", Name: "tests", FgCommand: "pytest", UnreadOutput: true, HasBell: true, LastActiveAt: time.Now()},
+		{ID: "s2", Name: "agent-b", LastActiveAt: time.Now()},
+		{ID: "s1", Name: "agent-a", LastActiveAt: now},
+	}
+	if changed := st.liveRefresh(); !changed {
+		t.Fatalf("expected UI change when new session s4 appeared")
+	}
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2", "s3", "s4"}, "after external creation")
+	if !st.entries[4].isCreate {
+		t.Fatalf("expected '+ New session' at final index 4")
+	}
+	if st.currentSelectedID() != "s2" || st.selected != 1 {
+		t.Fatalf("selection shifted on external creation: id=%q idx=%d", st.currentSelectedID(), st.selected)
+	}
+
+	// Move selection to s3 (index 2), then s1 exits externally:
+	// s2, s3, s4 keep relative order and selection stays on s3 (now index 1).
+	st.moveSelection(1)
+	if st.currentSelectedID() != "s3" {
+		t.Fatalf("expected s3 selected, got %q", st.currentSelectedID())
+	}
+	curList = []protocol.SessionInfo{
+		{ID: "s4", Name: "worker", LastActiveAt: time.Now()},
+		{ID: "s3", Name: "tests", FgCommand: "pytest", UnreadOutput: true, HasBell: true, LastActiveAt: time.Now()},
+		{ID: "s2", Name: "agent-b", LastActiveAt: time.Now()},
+	}
+	if changed := st.liveRefresh(); !changed {
+		t.Fatalf("expected UI change when s1 exited")
+	}
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s2", "s3", "s4"}, "after s1 exit")
+	if st.currentSelectedID() != "s3" || st.selected != 1 {
+		t.Fatalf("expected selection preserved on s3 at index 1, got id=%q idx=%d", st.currentSelectedID(), st.selected)
+	}
+
+	// Highlight "+ New session" and create s5 externally: "+ New session" stays selected.
+	st.selected = len(st.entries) - 1
+	if !st.entries[st.selected].isCreate {
+		t.Fatalf("expected create row selected")
+	}
+	curList = append([]protocol.SessionInfo{{ID: "s5", Name: "deploy", LastActiveAt: time.Now()}}, curList...)
+	if changed := st.liveRefresh(); !changed {
+		t.Fatalf("expected UI change when s5 appeared")
+	}
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s2", "s3", "s4", "s5"}, "after s5 creation")
+	if !st.entries[st.selected].isCreate || st.selected != 4 {
+		t.Fatalf("expected '+ New session' to remain selected at index 4, got idx=%d isCreate=%v", st.selected, st.entries[st.selected].isCreate)
+	}
+}
+
+func TestSwitcherStableOrderWithActiveSearchQuery(t *testing.T) {
+	now := time.Now()
+	curList := []protocol.SessionInfo{
+		{ID: "s1", Name: "work-a", Title: "build", LastActiveAt: now},
+		{ID: "s2", Name: "work-b", Title: "build", LastActiveAt: now.Add(-1 * time.Minute)},
+		{ID: "s3", Name: "logs", Title: "tail", LastActiveAt: now.Add(-2 * time.Minute)},
+	}
+
+	var out bytes.Buffer
+	st := &state{
+		cfg: Config{
+			Rows: 24,
+			Cols: 100,
+			Out:  &out,
+			Callbacks: Callbacks{
+				ListSessions: func() ([]protocol.SessionInfo, error) {
+					cp := make([]protocol.SessionInfo, len(curList))
+					copy(cp, curList)
+					return cp, nil
+				},
+			},
+		},
+		rows:         24,
+		cols:         100,
+		previewCache: make(map[string]previewCacheEntry),
+	}
+	st.reloadSessions()
+	st.rebuildEntries()
+	st.selectInitial()
+
+	// Type "work" -> equal-score matches s1, s2 appear in pinned open-time order.
+	st.handleInput([]byte("work"))
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2"}, "initial query 'work'")
+
+	// Live refresh flips daemon order and updates s2.LastActiveAt -> order must stay [s1, s2].
+	curList = []protocol.SessionInfo{
+		{ID: "s2", Name: "work-b", Title: "build", UnreadOutput: true, LastActiveAt: time.Now()},
+		{ID: "s1", Name: "work-a", Title: "build", LastActiveAt: now},
+		{ID: "s3", Name: "logs", Title: "tail", LastActiveAt: now.Add(-2 * time.Minute)},
+	}
+	st.liveRefresh()
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2"}, "query 'work' after live refresh")
+
+	// Clear query (Ctrl+U) and search by Title ("build"): even if s1's dynamic title
+	// grows much longer (lowering its fuzzy score below s2), live refresh must NOT swap rows.
+	st.handleInput([]byte{0x15})
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2", "s3"}, "after clearing query")
+
+	st.handleInput([]byte("build"))
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2"}, "initial query 'build'")
+
+	curList = []protocol.SessionInfo{
+		{ID: "s2", Name: "work-b", Title: "build", UnreadOutput: true, LastActiveAt: time.Now()},
+		{ID: "s1", Name: "work-a", Title: "spinner: very long dynamic build progress title 1234567890", LastActiveAt: now},
+		{ID: "s3", Name: "logs", Title: "tail", LastActiveAt: now.Add(-2 * time.Minute)},
+	}
+	st.liveRefresh()
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2"}, "query 'build' after title length change")
+}
+
+func TestSwitcherStableOrderOnRenameKillAndEvents(t *testing.T) {
+	now := time.Now()
+	curList := []protocol.SessionInfo{
+		{ID: "s1", Name: "alpha", Attached: true, LastActiveAt: now},
+		{ID: "s2", Name: "beta", LastActiveAt: now.Add(-1 * time.Minute)},
+		{ID: "s3", Name: "gamma", LastActiveAt: now.Add(-2 * time.Minute)},
+	}
+
+	var out bytes.Buffer
+	st := &state{
+		cfg: Config{
+			CurrentSessionID: "s1",
+			Rows:             24,
+			Cols:             100,
+			AllowCancel:      true,
+			Out:              &out,
+			Callbacks: Callbacks{
+				ListSessions: func() ([]protocol.SessionInfo, error) {
+					cp := make([]protocol.SessionInfo, len(curList))
+					copy(cp, curList)
+					return cp, nil
+				},
+				Rename: func(target, newName string) (protocol.SessionInfo, error) {
+					// Simulate daemon returning sessions in newly re-sorted order on reload.
+					curList = []protocol.SessionInfo{
+						{ID: "s3", Name: "gamma", LastActiveAt: time.Now()},
+						{ID: "s2", Name: newName, LastActiveAt: now.Add(-1 * time.Minute)},
+						{ID: "s1", Name: "alpha", Attached: true, LastActiveAt: now},
+					}
+					return curList[1], nil
+				},
+				KillSession: func(target string) error {
+					// Simulate daemon returning remaining sessions in flipped order.
+					curList = []protocol.SessionInfo{
+						{ID: "s3", Name: "gamma", LastActiveAt: time.Now()},
+						{ID: "s1", Name: "alpha", Attached: true, LastActiveAt: now},
+					}
+					return nil
+				},
+			},
+		},
+		rows:         24,
+		cols:         100,
+		previewCache: make(map[string]previewCacheEntry),
+	}
+
+	st.reloadSessions()
+	st.rebuildEntries()
+	st.selectInitial()
+	st.moveSelection(1) // highlight s2 ("beta")
+
+	// Rename s2 -> "beta-2": s3 must NOT jump ahead of s1, and s2 stays selected at index 1.
+	st.handleInput([]byte{0x12}) // Ctrl+R
+	st.handleInput([]byte("-2\r"))
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s2", "s3"}, "after rename")
+	if st.entries[1].result.Session.Name != "beta-2" || st.currentSelectedID() != "s2" || st.selected != 1 {
+		t.Fatalf("unexpected state after rename: entry=%+v selected=%d", st.entries[1].result.Session, st.selected)
+	}
+
+	// Kill s2: remaining sessions stay [s1, s3] without s3 jumping ahead of s1.
+	st.handleInput([]byte{0x18}) // Ctrl+X
+	st.handleInput([]byte("y"))
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s3"}, "after kill")
+	if st.currentSelectedID() != "s3" || st.selected != 1 {
+		t.Fatalf("expected s3 at index 1 after killing s2, got id=%q idx=%d", st.currentSelectedID(), st.selected)
+	}
+
+	// Verify EventRefresh in Run preserves pinned order and keeps cursor on the same session.
+	var mu sync.Mutex
+	evList := []protocol.SessionInfo{
+		{ID: "s1", Name: "alpha", Attached: true},
+		{ID: "s2", Name: "beta", Attached: false},
+		{ID: "s3", Name: "gamma", Attached: false},
+	}
+	inCh := make(chan []byte, 4)
+	evCh := make(chan ExternalEvent, 4)
+	evOut := &syncWriteCounter{}
+	doneCh := make(chan Result, 1)
+	go func() {
+		doneCh <- Run(Config{
+			CurrentSessionID: "s1",
+			AllowCancel:      true,
+			Rows:             24,
+			Cols:             100,
+			RefreshInterval:  -1,
+			InputCh:          inCh,
+			EventCh:          evCh,
+			Out:              evOut,
+			Callbacks: Callbacks{
+				ListSessions: func() ([]protocol.SessionInfo, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					cp := make([]protocol.SessionInfo, len(evList))
+					copy(cp, evList)
+					return cp, nil
+				},
+			},
+		})
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, s := evOut.snapshot(); strings.Contains(s, "gamma") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Move highlight from s1 (0) -> s2 (1) and wait for the render to complete
+	// before delivering EventRefresh so channel select order is deterministic.
+	writesBeforeMove, _ := evOut.snapshot()
+	inCh <- []byte("\x1b[B")
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if w, _ := evOut.snapshot(); w > writesBeforeMove {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Fire EventRefresh with flipped daemon list where s3 is first and s1 exited.
+	// Order must stay [s2, s3] and selection must remain on s2!
+	mu.Lock()
+	evList = []protocol.SessionInfo{
+		{ID: "s3", Name: "gamma", Attached: false},
+		{ID: "s2", Name: "beta", Attached: false},
+	}
+	mu.Unlock()
+	evCh <- ExternalEvent{Kind: EventRefresh, Notice: "reloaded"}
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, s := evOut.snapshot(); strings.Contains(s, "reloaded") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Pressing Enter immediately must select s2 (still selected, not jumped to s3).
+	inCh <- []byte{'\r'}
+	select {
+	case res := <-doneCh:
+		if res.Action != ActionSelect || res.Target != "s2" {
+			t.Fatalf("expected s2 to remain selected after EventRefresh, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("switcher did not exit after EventRefresh + Enter")
+	}
+}
+
+func TestSwitcherReopenPicksUpFreshActiveFirstOrder(t *testing.T) {
+	var mu sync.Mutex
+	curList := []protocol.SessionInfo{
+		{ID: "s1", Name: "first", Attached: false},
+		{ID: "s2", Name: "second", Attached: false},
+	}
+
+	listFn := func() ([]protocol.SessionInfo, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := make([]protocol.SessionInfo, len(curList))
+		copy(cp, curList)
+		return cp, nil
+	}
+
+	// First open: pins [s1, s2]. Even after daemon flips order to [s2, s1] and live
+	// refresh runs, pressing Enter selects s1 (row 0, not s2!).
+	inCh1 := make(chan []byte, 4)
+	out1 := &syncWriteCounter{}
+	doneCh1 := make(chan Result, 1)
+	go func() {
+		doneCh1 <- Run(Config{
+			ExitOnEsc:       true,
+			Rows:            20,
+			Cols:            100,
+			RefreshInterval: 15 * time.Millisecond,
+			InputCh:         inCh1,
+			Out:             out1,
+			Callbacks: Callbacks{
+				ListSessions: listFn,
+			},
+		})
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, s := out1.snapshot(); strings.Contains(s, "first") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Flip daemon order while switcher is open and let liveRefresh tick.
+	mu.Lock()
+	curList = []protocol.SessionInfo{
+		{ID: "s2", Name: "second", Attached: false, UnreadOutput: true},
+		{ID: "s1", Name: "first", Attached: false},
+	}
+	mu.Unlock()
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, s := out1.snapshot(); strings.Contains(s, "new") {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Press Down then Enter: since order stayed [s1, s2] and initial selection was s1 (index 0),
+	// Down moves to s2 (index 1).
+	inCh1 <- []byte("\x1b[B\r")
+	select {
+	case res := <-doneCh1:
+		if res.Action != ActionSelect || res.Target != "s2" {
+			t.Fatalf("first open: expected Down+Enter to select s2, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("first switcher did not exit")
+	}
+
+	// Second open: fresh switcher instance picks up daemon's new active-first order [s2, s1],
+	// so pressing Enter immediately selects s2 (now index 0)!
+	inCh2 := make(chan []byte, 4)
+	inCh2 <- []byte{'\r'}
+	res2 := Run(Config{
+		ExitOnEsc:       true,
+		Rows:            20,
+		Cols:            100,
+		RefreshInterval: -1,
+		InputCh:         inCh2,
+		Out:             &bytes.Buffer{},
+		Callbacks: Callbacks{
+			ListSessions: listFn,
+		},
+	})
+	if res2.Action != ActionSelect || res2.Target != "s2" {
+		t.Fatalf("second open: expected Enter to select newly active s2 first, got %+v", res2)
+	}
+}
