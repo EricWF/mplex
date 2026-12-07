@@ -7,7 +7,7 @@ import (
 )
 
 var expectedSubcommands = []string{
-	"new", "attach", "switch", "list", "status",
+	"new", "attach", "switch", "last", "split", "unsplit", "focus", "list", "status",
 	"capture", "read", "logs", "send", "follow", "wait", "mcp",
 	"rename", "kill", "detach",
 	"save", "restore", "config", "completion",
@@ -38,7 +38,7 @@ func TestGenerateSupportedShells(t *testing.T) {
 
 func TestGenerateKeyFlagsPresent(t *testing.T) {
 	// Fish defines long flags with `-l <name>`, zsh/bash with `--<name>`.
-	flags := []string{"json", "socket", "key", "pick", "scrollback", "lines", "enter", "all", "file", "with-scrollback", "force", "path", "init"}
+	flags := []string{"json", "socket", "key", "last-key", "split-v-key", "split-h-key", "unsplit-key", "pick", "scrollback", "lines", "enter", "all", "file", "with-scrollback", "force", "path", "init"}
 	for _, shell := range SupportedShells {
 		out, err := Generate(shell)
 		if err != nil {

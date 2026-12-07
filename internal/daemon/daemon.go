@@ -379,9 +379,14 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	d.mu.Unlock()
 
 	defer func() {
+		c.stopCompositor()
 		if sess := c.currentSession(); sess != nil {
 			sess.Detach(c)
 		}
+		for _, sess := range c.splitSessionList() {
+			sess.Detach(c)
+		}
+		c.setSplitSessions(nil)
 		if sess := c.currentFollowed(); sess != nil {
 			sess.Unfollow(c)
 			c.clearFollowed(sess)
@@ -411,6 +416,16 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 		c.touch()
 		if sess := c.currentSession(); sess != nil {
 			_ = sess.WriteInput(frame.Payload)
+		}
+
+	case protocol.MsgPaneStdin:
+		c.touch()
+		if sid, data, err := protocol.DecodePaneStdin(frame.Payload); err == nil && sid != "" {
+			if sess := c.getSplitSession(sid); sess != nil {
+				_ = sess.WriteInput(data)
+			} else if sess := d.findSession(sid); sess != nil {
+				_ = sess.WriteInput(data)
+			}
 		}
 
 	case protocol.MsgResize:
@@ -484,7 +499,14 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			})
 			return
 		}
-		// Detach from any previous session first.
+		// Detach from any previous session or split layout first.
+		c.stopCompositor()
+		for _, prev := range c.splitSessionList() {
+			if prev != sess {
+				prev.Detach(c)
+			}
+		}
+		c.setSplitSessions(nil)
 		if prev := c.currentSession(); prev != nil && prev != sess {
 			prev.Detach(c)
 		}
@@ -504,6 +526,11 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 				c.enqueueJSON(protocol.MsgDetachResp, protocol.DetachResp{Error: "no active interactive client found"})
 				return
 			}
+			target.stopCompositor()
+			for _, sess := range target.splitSessionList() {
+				sess.Detach(target)
+			}
+			target.setSplitSessions(nil)
 			if sess := target.currentSession(); sess != nil {
 				sess.Detach(target)
 				target.clearSession(sess)
@@ -512,6 +539,11 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			c.enqueueJSON(protocol.MsgDetachResp, protocol.DetachResp{})
 			return
 		}
+		c.stopCompositor()
+		for _, sess := range c.splitSessionList() {
+			sess.Detach(c)
+		}
+		c.setSplitSessions(nil)
 		if sess := c.currentSession(); sess != nil {
 			sess.Detach(c)
 			c.clearSession(sess)
@@ -522,7 +554,13 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 		var req protocol.PauseReq
 		_ = protocol.DecodeJSON(frame.Payload, &req)
 		hasKitty := c.outerHasKitty()
+		c.setCompositorPaused(req.Paused)
 		if sess := c.currentSession(); sess != nil {
+			if sess.SetPaused(c, req.Paused) {
+				hasKitty = true
+			}
+		}
+		for _, sess := range c.splitSessionList() {
 			if sess.SetPaused(c, req.Paused) {
 				hasKitty = true
 			}
@@ -713,6 +751,56 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			c.enqueueJSON(protocol.MsgFollowResp, protocol.FollowResp{Error: err.Error()})
 			return
 		}
+
+	case protocol.MsgLayoutReq:
+		var req protocol.LayoutReq
+		if err := protocol.DecodeJSON(frame.Payload, &req); err != nil {
+			c.enqueueJSON(protocol.MsgLayoutResp, protocol.LayoutResp{Error: err.Error()})
+			return
+		}
+		resp := d.handleLayoutReq(c, req)
+		c.enqueueJSON(protocol.MsgLayoutResp, resp)
+
+	case protocol.MsgClientActionReq:
+		var req protocol.ClientActionReq
+		if err := protocol.DecodeJSON(frame.Payload, &req); err != nil {
+			c.enqueueJSON(protocol.MsgClientActionResp, protocol.ClientActionResp{Error: err.Error()})
+			return
+		}
+		target := d.findInteractiveClient(req.ClientID, req.SessionID, c.id)
+		if target == nil {
+			c.enqueueJSON(protocol.MsgClientActionResp, protocol.ClientActionResp{
+				Error: "no active interactive client found",
+			})
+			return
+		}
+		target.enqueueJSON(protocol.MsgClientAction, protocol.ClientActionEvent{
+			Action:    req.Action,
+			Target:    req.Target,
+			CreateNew: req.CreateNew,
+		})
+		c.enqueueJSON(protocol.MsgClientActionResp, protocol.ClientActionResp{
+			Client: target.id,
+		})
+
+	case protocol.MsgPaneCopyReq:
+		var req protocol.PaneCopyReq
+		if err := protocol.DecodeJSON(frame.Payload, &req); err != nil {
+			c.enqueueJSON(protocol.MsgPaneCopyResp, protocol.PaneCopyResp{Error: err.Error()})
+			return
+		}
+		sess := d.findSession(req.SessionID)
+		if sess == nil {
+			c.enqueueJSON(protocol.MsgPaneCopyResp, protocol.PaneCopyResp{Error: "session not found"})
+			return
+		}
+		text := sess.ExtractPaneSelection(req.Rows, req.Cols, req.ScrollOffset, vt.PaneSelection{
+			StartRow: req.Selection.StartRow,
+			StartCol: req.Selection.StartCol,
+			EndRow:   req.Selection.EndRow,
+			EndCol:   req.Selection.EndCol,
+		})
+		c.enqueueJSON(protocol.MsgPaneCopyResp, protocol.PaneCopyResp{Text: text})
 	}
 }
 
@@ -731,6 +819,9 @@ func (d *Daemon) findInteractiveClient(clientID, sessionID, excludeID string) *C
 				continue
 			}
 			if sess := c.currentSession(); sess != nil && sess.id == sessionID {
+				return c
+			}
+			if c.hasSplitSession(sessionID) {
 				return c
 			}
 		}
@@ -759,11 +850,15 @@ type ClientConn struct {
 
 	stateMu        sync.Mutex
 	sess           *Session
+	splitSessions  map[string]*Session
 	followed       *Session
 	interactive    bool
 	size           protocol.WinSize
 	lastAct        time.Time
 	outerKittyUsed bool
+
+	compMu sync.Mutex
+	comp   *splitCompositor
 
 	writeMu    sync.Mutex
 	writeCond  *sync.Cond
@@ -851,6 +946,48 @@ func (c *ClientConn) clearSession(s *Session) {
 		c.sess = nil
 	}
 	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) setSplitSessions(m map[string]*Session) {
+	c.stateMu.Lock()
+	c.splitSessions = m
+	c.lastAct = time.Now()
+	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) clearSplitSession(s *Session) {
+	if s == nil {
+		return
+	}
+	c.stateMu.Lock()
+	if cur, ok := c.splitSessions[s.id]; ok && cur == s {
+		delete(c.splitSessions, s.id)
+	}
+	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) getSplitSession(id string) *Session {
+	c.stateMu.Lock()
+	s := c.splitSessions[id]
+	c.stateMu.Unlock()
+	return s
+}
+
+func (c *ClientConn) hasSplitSession(id string) bool {
+	c.stateMu.Lock()
+	_, ok := c.splitSessions[id]
+	c.stateMu.Unlock()
+	return ok
+}
+
+func (c *ClientConn) splitSessionList() []*Session {
+	c.stateMu.Lock()
+	out := make([]*Session, 0, len(c.splitSessions))
+	for _, s := range c.splitSessions {
+		out = append(out, s)
+	}
+	c.stateMu.Unlock()
+	return out
 }
 
 func (c *ClientConn) currentFollowed() *Session {

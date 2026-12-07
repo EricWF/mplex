@@ -42,6 +42,8 @@ type RPCConn struct {
 	SwitchSessionCh chan protocol.SwitchSessionEvent
 	SessionExitedCh chan protocol.SessionExitedEvent
 	DetachedCh      chan protocol.DetachedEvent
+	ClientActionCh  chan protocol.ClientActionEvent
+	PaneStatesCh    chan protocol.PaneStatesEvent
 }
 
 // Dial connects to an existing daemon at socketPath.
@@ -59,6 +61,8 @@ func Dial(socketPath string, out io.Writer) (*RPCConn, error) {
 		SwitchSessionCh: make(chan protocol.SwitchSessionEvent, 4),
 		SessionExitedCh: make(chan protocol.SessionExitedEvent, 4),
 		DetachedCh:      make(chan protocol.DetachedEvent, 4),
+		ClientActionCh:  make(chan protocol.ClientActionEvent, 8),
+		PaneStatesCh:    make(chan protocol.PaneStatesEvent, 8),
 	}
 	go rc.readLoop()
 	return rc, nil
@@ -239,6 +243,31 @@ func (rc *RPCConn) readLoop() {
 			default:
 			}
 
+		case protocol.MsgClientAction:
+			var ev protocol.ClientActionEvent
+			_ = protocol.DecodeJSON(frame.Payload, &ev)
+			select {
+			case rc.ClientActionCh <- ev:
+			default:
+			}
+
+		case protocol.MsgPaneStates:
+			var ev protocol.PaneStatesEvent
+			_ = protocol.DecodeJSON(frame.Payload, &ev)
+			select {
+			case rc.PaneStatesCh <- ev:
+			default:
+				// Coalesce stale state updates by draining one old entry if buffer is full.
+				select {
+				case <-rc.PaneStatesCh:
+				default:
+				}
+				select {
+				case rc.PaneStatesCh <- ev:
+				default:
+				}
+			}
+
 		default:
 			if rc.windowTitleEnabled.Load() {
 				switch frame.Type {
@@ -280,6 +309,15 @@ func (rc *RPCConn) SendStdin(data []byte) error {
 	rc.writeMu.Lock()
 	defer rc.writeMu.Unlock()
 	return protocol.WriteFrame(rc.conn, protocol.MsgStdin, data)
+}
+
+func (rc *RPCConn) SendPaneStdin(sessionID string, data []byte) error {
+	if sessionID == "" || len(data) == 0 {
+		return nil
+	}
+	rc.writeMu.Lock()
+	defer rc.writeMu.Unlock()
+	return protocol.WriteFrame(rc.conn, protocol.MsgPaneStdin, protocol.EncodePaneStdin(sessionID, data))
 }
 
 func (rc *RPCConn) SendResize(sz protocol.WinSize) error {
@@ -479,4 +517,31 @@ func (rc *RPCConn) Follow(req protocol.FollowReq) (protocol.FollowResp, error) {
 		err = errors.New(resp.Error)
 	}
 	return resp, err
+}
+
+func (rc *RPCConn) SetLayout(req protocol.LayoutReq) (protocol.LayoutResp, error) {
+	var resp protocol.LayoutResp
+	err := rc.call(protocol.MsgLayoutReq, req, protocol.MsgLayoutResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp, err
+}
+
+func (rc *RPCConn) SendClientAction(req protocol.ClientActionReq) (protocol.ClientActionResp, error) {
+	var resp protocol.ClientActionResp
+	err := rc.call(protocol.MsgClientActionReq, req, protocol.MsgClientActionResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp, err
+}
+
+func (rc *RPCConn) CopyPaneSelection(req protocol.PaneCopyReq) (string, error) {
+	var resp protocol.PaneCopyResp
+	err := rc.call(protocol.MsgPaneCopyReq, req, protocol.MsgPaneCopyResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp.Text, err
 }

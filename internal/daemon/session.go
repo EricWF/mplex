@@ -34,6 +34,7 @@ type Session struct {
 	vt              *vt.Terminal
 	size            protocol.WinSize
 	client          *ClientConn
+	composited      bool
 	followers       map[*ClientConn]struct{}
 	paused          bool
 	pausedGen       uint64
@@ -241,7 +242,7 @@ func (s *Session) readLoop() {
 				s.mu.Unlock()
 				return
 			}
-			if s.client == nil || s.paused {
+			if s.client == nil || s.paused || s.composited {
 				s.vt.OnQueryReply = func(reply []byte) {
 					cp := append([]byte(nil), reply...)
 					select {
@@ -252,16 +253,31 @@ func (s *Session) readLoop() {
 			} else {
 				s.vt.OnQueryReply = nil
 			}
+			if s.client != nil && !s.paused && s.composited {
+				clipClient := s.client
+				s.vt.OnClipboard = func(seq []byte) {
+					cp := append([]byte(nil), seq...)
+					clipClient.enqueueFrame(protocol.MsgStdout, cp)
+				}
+			} else {
+				s.vt.OnClipboard = nil
+			}
 			s.vt.Write(chunk)
 			s.lastActiveAt = time.Now()
 			client := s.client
 			paused := s.paused
+			composited := s.composited
 			markOuterKitty := false
+			notifyComposite := false
 			if client != nil && !paused {
-				s.lastSeenGen = s.vt.Generation
-				s.lastSeenBell = s.vt.BellCount
-				markOuterKitty = s.vt.HasKittyGraphics()
-				client.enqueueFrame(protocol.MsgStdout, chunk)
+				if composited {
+					notifyComposite = true
+				} else {
+					s.lastSeenGen = s.vt.Generation
+					s.lastSeenBell = s.vt.BellCount
+					markOuterKitty = s.vt.HasKittyGraphics()
+					client.enqueueFrame(protocol.MsgStdout, chunk)
+				}
 			}
 			for f := range s.followers {
 				f.enqueueFrame(protocol.MsgStdout, chunk)
@@ -269,6 +285,9 @@ func (s *Session) readLoop() {
 			s.mu.Unlock()
 			if markOuterKitty {
 				client.setOuterHasKitty(true)
+			}
+			if notifyComposite {
+				client.notifyCompositeDirty()
 			}
 		}
 		if err != nil {
@@ -340,6 +359,7 @@ drained:
 	client := s.client
 	name := s.name
 	s.client = nil
+	s.composited = false
 	followers := make([]*ClientConn, 0, len(s.followers))
 	for f := range s.followers {
 		followers = append(followers, f)
@@ -358,6 +378,7 @@ drained:
 	}
 	if client != nil {
 		client.clearSession(s)
+		client.clearSplitSession(s)
 		client.enqueueJSON(protocol.MsgSessionExited, exitEv)
 	}
 	for _, f := range followers {
@@ -460,9 +481,11 @@ func (s *Session) Attach(c *ClientConn, sz protocol.WinSize, replayLines int) (p
 	prevClient := s.client
 	if prevClient != nil && prevClient != c {
 		s.client = nil
+		s.composited = false
 		s.paused = false
 		s.flushPendingQueriesLocked()
 		prevClient.clearSession(s)
+		prevClient.clearSplitSession(s)
 		prevClient.enqueueJSON(protocol.MsgDetached, protocol.DetachedEvent{
 			Reason:      fmt.Sprintf("session %q attached by another client", s.name),
 			Stolen:      true,
@@ -485,8 +508,10 @@ func (s *Session) Attach(c *ClientConn, sz protocol.WinSize, replayLines int) (p
 	hasKitty := s.vt.HasKittyGraphics()
 	inAlt := s.vt.InAltScreen
 	s.client = c
+	s.composited = false
 	s.paused = false
 	s.vt.OnQueryReply = nil
+	s.vt.OnClipboard = nil
 	s.lastSeenGen = s.vt.Generation
 	s.lastSeenBell = s.vt.BellCount
 	s.lastActiveAt = time.Now()
@@ -528,6 +553,82 @@ func (s *Session) flushPendingQueriesLocked() {
 	}
 }
 
+// AttachComposited attaches client c to this session as one pane of a split
+// layout, resizing the PTY/VT to the pane dimensions and enabling daemon-side
+// query replies and OSC 52 clipboard passthrough.
+func (s *Session) AttachComposited(c *ClientConn, sz protocol.WinSize) (protocol.SessionInfo, error) {
+	s.mu.Lock()
+	if s.exited {
+		s.mu.Unlock()
+		return protocol.SessionInfo{}, errors.New("session has exited")
+	}
+
+	prevClient := s.client
+	if prevClient != nil && prevClient != c {
+		s.client = nil
+		s.composited = false
+		s.paused = false
+		s.flushPendingQueriesLocked()
+		prevClient.clearSession(s)
+		prevClient.clearSplitSession(s)
+		prevClient.enqueueJSON(protocol.MsgDetached, protocol.DetachedEvent{
+			Reason:      fmt.Sprintf("session %q attached by another client", s.name),
+			Stolen:      true,
+			SessionID:   s.id,
+			SessionName: s.name,
+		})
+	}
+
+	if sz.Rows > 0 && sz.Cols > 0 {
+		s.resizeLocked(sz)
+	}
+
+	s.client = c
+	s.composited = true
+	s.paused = false
+	s.flushPendingQueriesLocked()
+	s.lastActiveAt = time.Now()
+	info := s.infoLocked()
+	s.mu.Unlock()
+	return info, nil
+}
+
+// RenderPane captures a composited pane render snapshot + session metadata under s.mu.
+func (s *Session) RenderPane(rows, cols, scrollOffset int, sel *vt.PaneSelection, markSeen bool) (vt.PaneSnapshot, protocol.SessionInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if markSeen {
+		s.lastSeenGen = s.vt.Generation
+		s.lastSeenBell = s.vt.BellCount
+	}
+	snap := s.vt.RenderPane(rows, cols, scrollOffset, sel)
+	info := s.infoLocked()
+	return snap, info
+}
+
+// ExtractPaneSelection extracts selected text from the session's shadow VT.
+func (s *Session) ExtractPaneSelection(rows, cols, scrollOffset int, sel vt.PaneSelection) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.vt.ExtractPaneSelection(rows, cols, scrollOffset, sel)
+}
+
+// SendFocusEvent sends CSI I (focus-in) or CSI O (focus-out) to the PTY when
+// the session has FocusEvents (?1004) enabled.
+func (s *Session) SendFocusEvent(focused bool) {
+	s.mu.Lock()
+	wants := !s.exited && s.vt.FocusEvents
+	s.mu.Unlock()
+	if !wants {
+		return
+	}
+	if focused {
+		_, _ = s.ptmx.Write([]byte("\x1b[I"))
+	} else {
+		_, _ = s.ptmx.Write([]byte("\x1b[O"))
+	}
+}
+
 // Detach disconnects client if it is currently attached to this session.
 func (s *Session) Detach(c *ClientConn) {
 	s.mu.Lock()
@@ -537,7 +638,9 @@ func (s *Session) Detach(c *ClientConn) {
 			s.lastSeenBell = s.vt.BellCount
 		}
 		s.client = nil
+		s.composited = false
 		s.paused = false
+		s.vt.OnClipboard = nil
 		s.flushPendingQueriesLocked()
 	}
 	s.mu.Unlock()
@@ -740,7 +843,7 @@ func (s *Session) infoLocked() protocol.SessionInfo {
 	}
 
 	var unreadOutput, hasBell bool
-	if s.client == nil || s.paused {
+	if s.client == nil || s.paused || s.composited {
 		unreadOutput = s.vt.Generation > s.lastSeenGen
 		hasBell = s.vt.BellCount > s.lastSeenBell
 	}

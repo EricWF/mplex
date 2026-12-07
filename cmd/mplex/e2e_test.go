@@ -2173,3 +2173,216 @@ func TestExitingFinalShellWithBackgroundJobDoesNotHang(t *testing.T) {
 		})
 	}
 }
+
+func TestE2ELastSessionFlipAndSplitUnsplit(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "mplex")
+	sock := shortTempSock(t)
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	defer func() {
+		_ = exec.Command(bin, "--socket", sock, "kill", "--all").Run()
+	}()
+
+	cleanEnv := append(os.Environ(),
+		"MPLEX_CONFIG="+filepath.Join(tmp, "no-config.toml"),
+		"MPLEX_NO_UPDATE_CHECK=1",
+		"SHELL=/bin/sh",
+		"TERM=xterm-256color",
+	)
+
+	// Pre-create two detached sessions: alpha and beta.
+	for _, name := range []string{"alpha", "beta"} {
+		c := exec.Command(bin, "--socket", sock, "new", name, "-d", "--", "/bin/sh")
+		c.Env = cleanEnv
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("create %s: %v\n%s", name, err, out)
+		}
+	}
+
+	// Start interactive client attached to alpha inside a 28x100 PTY.
+	cmd := exec.Command(bin, "--socket", sock, "attach", "alpha")
+	cmd.Env = cleanEnv
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 28, Cols: 100})
+	if err != nil {
+		t.Fatalf("pty.StartWithSize: %v", err)
+	}
+	defer func() {
+		_ = ptmx.Close()
+		_ = cmd.Process.Kill()
+	}()
+
+	var mu sync.Mutex
+	outer := vt.New(28, 100, 1000)
+	go func() {
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := ptmx.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				outer.Write(buf[:n])
+				mu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	screenText := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(outer.Capture(vt.CaptureOptions{JoinWrapped: false}), "\n")
+	}
+	inAlt := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return outer.InAltScreen
+	}
+	waitCond := func(desc string, cond func() bool) {
+		t.Helper()
+		dl := time.Now().Add(5 * time.Second)
+		for time.Now().Before(dl) {
+			if cond() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s (inAlt=%v):\n%s", desc, inAlt(), screenText())
+	}
+
+	waitSessionAttached(t, bin, sock, "alpha")
+	_, _ = ptmx.Write([]byte("echo IN_ALPHA_ONE\r"))
+	waitCond("alpha ready", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "IN_ALPHA_ONE")
+	})
+
+	// Switch to beta via CLI so lastSessionID becomes alpha.
+	sw := exec.Command(bin, "--socket", sock, "switch", "beta")
+	sw.Env = cleanEnv
+	if out, err := sw.CombinedOutput(); err != nil {
+		t.Fatalf("mplex switch beta: %v\n%s", err, out)
+	}
+	waitSessionAttached(t, bin, sock, "beta")
+	_, _ = ptmx.Write([]byte("echo IN_BETA_TWO\r"))
+	waitCond("beta ready", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "IN_BETA_TWO")
+	})
+
+	// 1. Ctrl+^ (0x1e) flips back to alpha, and a second Ctrl+^ flips back to beta!
+	_, _ = ptmx.Write([]byte{0x1e})
+	waitCond("Ctrl+^ flipped to alpha", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "IN_ALPHA_ONE")
+	})
+	_, _ = ptmx.Write([]byte{0x1e})
+	waitCond("Ctrl+^ flipped back to beta", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "IN_BETA_TWO")
+	})
+
+	// 2. CLI `mplex last` and `mplex switch -` also flip back and forth!
+	lastCmd := exec.Command(bin, "--socket", sock, "last")
+	lastCmd.Env = cleanEnv
+	if out, err := lastCmd.CombinedOutput(); err != nil {
+		t.Fatalf("mplex last: %v\n%s", err, out)
+	}
+	waitCond("mplex last flipped to alpha", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "IN_ALPHA_ONE")
+	})
+	dashCmd := exec.Command(bin, "--socket", sock, "switch", "-")
+	dashCmd.Env = cleanEnv
+	if out, err := dashCmd.CombinedOutput(); err != nil {
+		t.Fatalf("mplex switch -: %v\n%s", err, out)
+	}
+	waitCond("mplex switch - flipped back to beta", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "IN_BETA_TWO")
+	})
+
+	// 3. Alt+| opens the session picker for the new vertical split pane (pre-selecting alpha!).
+	_, _ = ptmx.Write([]byte("\x1b|"))
+	waitCond("Alt+| opened split picker", func() bool {
+		txt := screenText()
+		return inAlt() && strings.Contains(txt, "Split vertical") && strings.Contains(txt, "alpha")
+	})
+	// Press Enter -> splits side-by-side: beta | alpha!
+	_, _ = ptmx.Write([]byte{'\r'})
+	waitCond("vertical split active showing beta and alpha side-by-side", func() bool {
+		txt := screenText()
+		return inAlt() &&
+			strings.Contains(txt, "│") &&
+			strings.Contains(txt, "IN_BETA_TWO") &&
+			strings.Contains(txt, "IN_ALPHA_ONE")
+	})
+
+	// Type in focused right pane (alpha), then Alt+Left to focus left pane (beta) and type there!
+	_, _ = ptmx.Write([]byte("echo SPLIT_RIGHT_OK\r"))
+	waitCond("right pane received input", func() bool {
+		return strings.Contains(screenText(), "SPLIT_RIGHT_OK")
+	})
+	_, _ = ptmx.Write([]byte("\x1b[1;3D")) // Alt+Left
+	time.Sleep(100 * time.Millisecond)
+	_, _ = ptmx.Write([]byte("echo SPLIT_LEFT_OK\r"))
+	waitCond("left pane received input after Alt+Left", func() bool {
+		return strings.Contains(screenText(), "SPLIT_LEFT_OK")
+	})
+
+	// 4. Alt+z unsplits back to full native main screen on focused pane (beta),
+	// keeping alpha alive in the background AND setting lastSessionID=alpha!
+	_, _ = ptmx.Write([]byte("\x1bz"))
+	waitCond("Alt+z unsplit back to native beta", func() bool {
+		txt := screenText()
+		return !inAlt() && strings.Contains(txt, "SPLIT_LEFT_OK")
+	})
+
+	// Verify both alpha and beta are still running in the daemon!
+	listOut, err := exec.Command(bin, "--socket", sock, "list", "--json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("mplex list --json: %v\n%s", err, listOut)
+	}
+	if !strings.Contains(string(listOut), `"alpha"`) || !strings.Contains(string(listOut), `"beta"`) {
+		t.Fatalf("expected both alpha and beta alive after unsplit, got:\n%s", listOut)
+	}
+
+	// Pressing Ctrl+^ right after unsplit immediately flips back to alpha!
+	_, _ = ptmx.Write([]byte{0x1e})
+	waitCond("Ctrl+^ after unsplit flipped straight to alpha", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "SPLIT_RIGHT_OK")
+	})
+
+	// 5. Horizontal split via CLI `mplex split -h beta`, then exiting beta auto-unsplits back to alpha!
+	spCmd := exec.Command(bin, "--socket", sock, "split", "-h", "beta")
+	spCmd.Env = cleanEnv
+	if out, err := spCmd.CombinedOutput(); err != nil {
+		t.Fatalf("mplex split -h beta: %v\n%s", err, out)
+	}
+	waitCond("horizontal split active with divider", func() bool {
+		txt := screenText()
+		return inAlt() &&
+			strings.Contains(txt, "─") &&
+			strings.Contains(txt, "SPLIT_RIGHT_OK") &&
+			strings.Contains(txt, "SPLIT_LEFT_OK")
+	})
+
+	// Exit the focused bottom pane (beta) -> must automatically unsplit back to native alpha!
+	_, _ = ptmx.Write([]byte("exit\r"))
+	waitCond("exiting split pane auto-unsplit back to native alpha", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "SPLIT_RIGHT_OK")
+	})
+
+	// Clean detach via Ctrl+\ -> Ctrl+Q.
+	_, _ = ptmx.Write([]byte{0x1c})
+	waitCond("switcher opened for detach", func() bool { return inAlt() })
+	_, _ = ptmx.Write([]byte{0x11})
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- cmd.Wait() }()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("mplex exited with error on detach: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("mplex did not exit cleanly after Ctrl+Q")
+	}
+}

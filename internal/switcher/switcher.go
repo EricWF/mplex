@@ -64,24 +64,25 @@ type Callbacks struct {
 
 // Config configures one invocation of the switcher overlay.
 type Config struct {
-	CurrentSessionID string
-	LastSessionID    string
-	TriggerLabel     string
-	Notice           string
-	DefaultCwd       string
-	Rows             int
-	Cols             int
-	AllowCancel      bool          // false when not returning to a currently attached session
-	PreferCreate     bool          // pre-select "+ New session" when opening unattached (e.g. second window)
-	ExitOnEsc        bool          // when AllowCancel is false and query is empty, Esc exits cleanly
-	ClearKittyAlt    bool          // clear alt-screen Kitty graphics placements on switcher open
-	RefreshInterval  time.Duration // periodic live refresh interval (0 defaults to 350ms, <0 disables)
-	InputCh          <-chan []byte
-	ResizeCh         <-chan protocol.WinSize
-	RefreshCh        <-chan string
-	EventCh          <-chan ExternalEvent
-	Out              io.Writer
-	Callbacks        Callbacks
+	CurrentSessionID  string
+	LastSessionID     string
+	ExcludeSessionIDs map[string]bool // optional session IDs to hide (e.g. sessions already open in split panes)
+	TriggerLabel      string
+	Notice            string
+	DefaultCwd        string
+	Rows              int
+	Cols              int
+	AllowCancel       bool          // false when not returning to a currently attached session
+	PreferCreate      bool          // pre-select "+ New session" when opening unattached (e.g. second window)
+	ExitOnEsc         bool          // when AllowCancel is false and query is empty, Esc exits cleanly
+	ClearKittyAlt     bool          // clear alt-screen Kitty graphics placements on switcher open
+	RefreshInterval   time.Duration // periodic live refresh interval (0 defaults to 350ms, <0 disables)
+	InputCh           <-chan []byte
+	ResizeCh          <-chan protocol.WinSize
+	RefreshCh         <-chan string
+	EventCh           <-chan ExternalEvent
+	Out               io.Writer
+	Callbacks         Callbacks
 }
 
 type uiMode int
@@ -321,6 +322,16 @@ func (st *state) reloadSessions() {
 // without moving, exited sessions are removed, and newly created sessions are
 // appended at the end so rows already on screen never shift under the user.
 func (st *state) mergeSessions(list []protocol.SessionInfo) []protocol.SessionInfo {
+	if len(st.cfg.ExcludeSessionIDs) > 0 {
+		filtered := make([]protocol.SessionInfo, 0, len(list))
+		for _, s := range list {
+			if !st.cfg.ExcludeSessionIDs[s.ID] {
+				filtered = append(filtered, s)
+			}
+		}
+		list = filtered
+	}
+
 	if len(st.pinnedOrder) == 0 {
 		merged := make([]protocol.SessionInfo, len(list))
 		copy(merged, list)
@@ -405,9 +416,18 @@ func (st *state) selectInitial() {
 			}
 		}
 	}
-	// Otherwise prefer the first detached session so we don't accidentally steal
-	// an attached session from another window; fall back to "+ New session" if all
-	// existing sessions are already attached elsewhere.
+	// Otherwise prefer LastSessionID if it is detached and available, else the
+	// first detached session so we don't accidentally steal another window's session;
+	// fall back to "+ New session" if all existing sessions are already attached elsewhere.
+	if st.cfg.LastSessionID != "" {
+		for i, e := range st.entries {
+			if !e.isCreate && e.result.Session.ID == st.cfg.LastSessionID && !e.result.Session.Attached {
+				st.selected = i
+				st.adjustScroll()
+				return
+			}
+		}
+	}
 	for i, e := range st.entries {
 		if !e.isCreate && !e.result.Session.Attached {
 			st.selected = i

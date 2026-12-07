@@ -64,6 +64,14 @@ func run(args []string) error {
 	eff, cfgErr := loadEffectiveConfig()
 	socketPath := eff.Socket
 	keySpec := eff.Key
+	lastKeySpec := eff.LastKey
+	splitVKeySpec := eff.SplitVKey
+	splitHKeySpec := eff.SplitHKey
+	unsplitKeySpec := eff.UnsplitKey
+	focusLeftKeySpec := eff.FocusLeftKey
+	focusRightKeySpec := eff.FocusRightKey
+	focusUpKeySpec := eff.FocusUpKey
+	focusDownKeySpec := eff.FocusDownKey
 	scrollback := eff.Scrollback
 	replayLines := eff.ReplayLines
 	windowTitle := eff.WindowTitle
@@ -74,6 +82,14 @@ func run(args []string) error {
 	fs.Usage = printUsage
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
 	fs.StringVar(&keySpec, "key", keySpec, "switcher trigger key (e.g. ctrl-\\, ctrl-space, alt-s, none)")
+	fs.StringVar(&lastKeySpec, "last-key", lastKeySpec, "hotkey to jump back to the previous session (default: ctrl-^)")
+	fs.StringVar(&splitVKeySpec, "split-v-key", splitVKeySpec, "hotkey to split vertically side-by-side (default: alt-|)")
+	fs.StringVar(&splitHKeySpec, "split-h-key", splitHKeySpec, "hotkey to split horizontally top/bottom (default: alt--)")
+	fs.StringVar(&unsplitKeySpec, "unsplit-key", unsplitKeySpec, "hotkey to unsplit back to focused pane (default: alt-z)")
+	fs.StringVar(&focusLeftKeySpec, "focus-left-key", focusLeftKeySpec, "hotkey to focus pane left while split (default: alt-left)")
+	fs.StringVar(&focusRightKeySpec, "focus-right-key", focusRightKeySpec, "hotkey to focus pane right while split (default: alt-right)")
+	fs.StringVar(&focusUpKeySpec, "focus-up-key", focusUpKeySpec, "hotkey to focus pane up while split (default: alt-up)")
+	fs.StringVar(&focusDownKeySpec, "focus-down-key", focusDownKeySpec, "hotkey to focus pane down while split (default: alt-down)")
 	fs.IntVar(&scrollback, "scrollback", scrollback, "max scrollback lines kept per session")
 	fs.IntVar(&replayLines, "replay-lines", replayLines, "max scrollback lines replayed on switch")
 	fs.BoolVar(&windowTitle, "window-title", windowTitle, "tag outer terminal window title with [session] name")
@@ -88,8 +104,41 @@ func run(args []string) error {
 		}
 		return err
 	}
+	if eff.ExplicitKeys == nil {
+		eff.ExplicitKeys = make(map[string]bool)
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "key":
+			eff.ExplicitKeys["key"] = true
+		case "last-key":
+			eff.ExplicitKeys["last_key"] = true
+		case "split-v-key":
+			eff.ExplicitKeys["split_v_key"] = true
+		case "split-h-key":
+			eff.ExplicitKeys["split_h_key"] = true
+		case "unsplit-key":
+			eff.ExplicitKeys["unsplit_key"] = true
+		case "focus-left-key":
+			eff.ExplicitKeys["focus_left_key"] = true
+		case "focus-right-key":
+			eff.ExplicitKeys["focus_right_key"] = true
+		case "focus-up-key":
+			eff.ExplicitKeys["focus_up_key"] = true
+		case "focus-down-key":
+			eff.ExplicitKeys["focus_down_key"] = true
+		}
+	})
 	eff.Socket = socketPath
 	eff.Key = keySpec
+	eff.LastKey = lastKeySpec
+	eff.SplitVKey = splitVKeySpec
+	eff.SplitHKey = splitHKeySpec
+	eff.UnsplitKey = unsplitKeySpec
+	eff.FocusLeftKey = focusLeftKeySpec
+	eff.FocusRightKey = focusRightKeySpec
+	eff.FocusUpKey = focusUpKeySpec
+	eff.FocusDownKey = focusDownKeySpec
 	eff.Scrollback = scrollback
 	eff.ReplayLines = replayLines
 	eff.WindowTitle = windowTitle
@@ -162,13 +211,25 @@ func run(args []string) error {
 		return runListCmd(socketPath, rest)
 
 	case "new", "n":
-		return runNewCmd(socketPath, keySpec, namingMode, scrollback, replayLines, windowTitle, *nested, rest)
+		return runNewCmd(eff, *nested, rest)
 
 	case "attach", "a":
-		return runAttachCmd(socketPath, keySpec, namingMode, scrollback, replayLines, windowTitle, *nested, rest)
+		return runAttachCmd(eff, *nested, rest)
 
 	case "switch", "pick", "s":
-		return runSwitchCmd(socketPath, keySpec, namingMode, scrollback, replayLines, windowTitle, rest)
+		return runSwitchCmd(eff, rest)
+
+	case "last":
+		return runLastCmd(socketPath, rest)
+
+	case "split":
+		return runSplitCmd(socketPath, rest)
+
+	case "unsplit":
+		return runUnsplitCmd(socketPath, rest)
+
+	case "focus":
+		return runFocusCmd(socketPath, rest)
 
 	case "capture", "read", "logs":
 		return runCaptureCmd(socketPath, rest)
@@ -198,16 +259,17 @@ func run(args []string) error {
 		// If already running inside an mplex session on the same socket, trigger
 		// the switcher on the outer client instead of accidentally nesting!
 		if !*nested && os.Getenv("MPLEX_SESSION") != "" && os.Getenv("MPLEX_SOCKET") == socketPath {
-			return runSwitchCmd(socketPath, keySpec, namingMode, scrollback, replayLines, windowTitle, nil)
+			return runSwitchCmd(eff, nil)
 		}
 		maybePromptUpdateAndReexec(socketPath)
-		trig, err := client.ParseTriggerKey(keySpec)
+		hs, err := buildHotkeySet(eff)
 		if err != nil {
 			return err
 		}
 		return client.RunInteractive(client.Options{
 			SocketPath:  socketPath,
-			Trigger:     trig,
+			Trigger:     hs.Switcher,
+			Hotkeys:     hs,
 			OpenPicker:  *openPicker,
 			Scrollback:  scrollback,
 			ReplayLines: replayLines,
@@ -222,13 +284,14 @@ func run(args []string) error {
 			return switchInsideMplex(socketPath, sub, true, scrollback, namingMode)
 		}
 		maybePromptUpdateAndReexec(socketPath)
-		trig, err := client.ParseTriggerKey(keySpec)
+		hs, err := buildHotkeySet(eff)
 		if err != nil {
 			return err
 		}
 		return client.RunInteractive(client.Options{
 			SocketPath:      socketPath,
-			Trigger:         trig,
+			Trigger:         hs.Switcher,
+			Hotkeys:         hs,
 			InitialTarget:   sub,
 			CreateIfMissing: true,
 			Scrollback:      scrollback,
@@ -315,7 +378,14 @@ func runListCmd(socketPath string, args []string) error {
 	return tw.Flush()
 }
 
-func runNewCmd(socketPath, keySpec, namingMode string, scrollback, replayLines int, windowTitle, nested bool, args []string) error {
+func runNewCmd(eff effectiveConfig, nested bool, args []string) error {
+	socketPath := eff.Socket
+	keySpec := eff.Key
+	namingMode := eff.Naming
+	scrollback := eff.Scrollback
+	replayLines := eff.ReplayLines
+	windowTitle := eff.WindowTitle
+
 	fs := flag.NewFlagSet("mplex new", flag.ContinueOnError)
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
 	fs.StringVar(&keySpec, "key", keySpec, "switcher trigger key")
@@ -336,6 +406,7 @@ func runNewCmd(socketPath, keySpec, namingMode string, scrollback, replayLines i
 	if err := fs.Parse(parseArgs); err != nil {
 		return err
 	}
+	eff.Key = keySpec
 	var err error
 	namingMode, err = normalizeNamingMode(namingMode)
 	if err != nil {
@@ -419,13 +490,14 @@ func runNewCmd(socketPath, keySpec, namingMode string, scrollback, replayLines i
 	}
 	maybePromptUpdateAndReexec(socketPath)
 
-	trig, err := client.ParseTriggerKey(keySpec)
+	hs, err := buildHotkeySet(eff)
 	if err != nil {
 		return err
 	}
 	return client.RunInteractive(client.Options{
 		SocketPath:  socketPath,
-		Trigger:     trig,
+		Trigger:     hs.Switcher,
+		Hotkeys:     hs,
 		CreateName:  name,
 		CreateCwd:   startDir,
 		CreateCmd:   cmdArgs,
@@ -436,7 +508,14 @@ func runNewCmd(socketPath, keySpec, namingMode string, scrollback, replayLines i
 	})
 }
 
-func runAttachCmd(socketPath, keySpec, namingMode string, scrollback, replayLines int, windowTitle, nested bool, args []string) error {
+func runAttachCmd(eff effectiveConfig, nested bool, args []string) error {
+	socketPath := eff.Socket
+	keySpec := eff.Key
+	namingMode := eff.Naming
+	scrollback := eff.Scrollback
+	replayLines := eff.ReplayLines
+	windowTitle := eff.WindowTitle
+
 	fs := flag.NewFlagSet("mplex attach", flag.ContinueOnError)
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
 	fs.StringVar(&keySpec, "key", keySpec, "switcher trigger key")
@@ -451,6 +530,9 @@ func runAttachCmd(socketPath, keySpec, namingMode string, scrollback, replayLine
 	if err := fs.Parse(parseArgs); err != nil {
 		return err
 	}
+	eff.Socket = socketPath
+	eff.Key = keySpec
+	eff.WindowTitle = windowTitle
 
 	target := ""
 	if fs.NArg() > 0 {
@@ -461,21 +543,22 @@ func runAttachCmd(socketPath, keySpec, namingMode string, scrollback, replayLine
 	// directly instead of nesting mplex inside mplex.
 	if !nested && os.Getenv("MPLEX_SESSION") != "" && os.Getenv("MPLEX_SOCKET") == socketPath {
 		if *pick || target == "" {
-			return runSwitchCmd(socketPath, keySpec, namingMode, scrollback, replayLines, windowTitle, nil)
+			return runSwitchCmd(eff, nil)
 		}
 		return switchInsideMplex(socketPath, target, *create, scrollback, namingMode)
 	}
 
 	maybePromptUpdateAndReexec(socketPath)
 
-	trig, err := client.ParseTriggerKey(keySpec)
+	hs, err := buildHotkeySet(eff)
 	if err != nil {
 		return err
 	}
 
 	return client.RunInteractive(client.Options{
 		SocketPath:      socketPath,
-		Trigger:         trig,
+		Trigger:         hs.Switcher,
+		Hotkeys:         hs,
 		InitialTarget:   target,
 		CreateIfMissing: *create,
 		OpenPicker:      *pick,
@@ -517,7 +600,13 @@ func switchInsideMplex(socketPath, target string, createIfMissing bool, scrollba
 	return err
 }
 
-func runSwitchCmd(socketPath, keySpec, namingMode string, scrollback, replayLines int, windowTitle bool, args []string) error {
+func runSwitchCmd(eff effectiveConfig, args []string) error {
+	socketPath := eff.Socket
+	namingMode := eff.Naming
+	scrollback := eff.Scrollback
+	replayLines := eff.ReplayLines
+	windowTitle := eff.WindowTitle
+
 	fs := flag.NewFlagSet("mplex switch", flag.ContinueOnError)
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
 	fs.BoolVar(&windowTitle, "window-title", windowTitle, "tag outer terminal window title with [session] name")
@@ -535,6 +624,11 @@ func runSwitchCmd(socketPath, keySpec, namingMode string, scrollback, replayLine
 	target := ""
 	if fs.NArg() > 0 {
 		target = fs.Arg(0)
+	}
+
+	// `mplex switch -` jumps back and forth to the previous session (like `cd -`).
+	if target == "-" {
+		return sendInteractiveAction(socketPath, *clientID, "last", "", false, *jsonOut)
 	}
 
 	// First try out-of-band switch / switcher trigger on an already attached interactive client!
@@ -581,14 +675,15 @@ func runSwitchCmd(socketPath, keySpec, namingMode string, scrollback, replayLine
 
 	// If no interactive client is attached yet (and we have a TTY), start one!
 	maybePromptUpdateAndReexec(socketPath)
-	trig, err := client.ParseTriggerKey(keySpec)
+	hs, err := buildHotkeySet(eff)
 	if err != nil {
 		return err
 	}
 	if target != "" {
 		return client.RunInteractive(client.Options{
 			SocketPath:    socketPath,
-			Trigger:       trig,
+			Trigger:       hs.Switcher,
+			Hotkeys:       hs,
 			InitialTarget: target,
 			Scrollback:    scrollback,
 			ReplayLines:   replayLines,
@@ -598,13 +693,129 @@ func runSwitchCmd(socketPath, keySpec, namingMode string, scrollback, replayLine
 	}
 	return client.RunInteractive(client.Options{
 		SocketPath:  socketPath,
-		Trigger:     trig,
+		Trigger:     hs.Switcher,
+		Hotkeys:     hs,
 		OpenPicker:  true,
 		Scrollback:  scrollback,
 		ReplayLines: replayLines,
 		WindowTitle: windowTitle,
 		NamingMode:  namingMode,
 	})
+}
+
+func sendInteractiveAction(socketPath, clientID, action, target string, createNew, jsonOut bool) error {
+	rc, err := client.Dial(socketPath, nil)
+	if err != nil {
+		return fmt.Errorf("daemon not running: %w", err)
+	}
+	defer rc.Close()
+
+	resp, err := rc.SendClientAction(protocol.ClientActionReq{
+		ClientID:  clientID,
+		SessionID: os.Getenv("MPLEX_SESSION_ID"),
+		Action:    action,
+		Target:    target,
+		CreateNew: createNew,
+	})
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeJSON(map[string]any{
+			"ok":     true,
+			"client": resp.Client,
+			"action": action,
+			"target": target,
+		})
+	}
+	return nil
+}
+
+func runLastCmd(socketPath string, args []string) error {
+	fs := flag.NewFlagSet("mplex last", flag.ContinueOnError)
+	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	clientID := fs.String("client", "", "specific client ID to target")
+	jsonOut := fs.Bool("json", false, "output result as JSON")
+
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{
+		"socket": true,
+		"client": true,
+	})
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+	return sendInteractiveAction(socketPath, *clientID, "last", "", false, *jsonOut)
+}
+
+func runSplitCmd(socketPath string, args []string) error {
+	fs := flag.NewFlagSet("mplex split", flag.ContinueOnError)
+	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	clientID := fs.String("client", "", "specific client ID to target")
+	vertShort := fs.Bool("v", false, "split vertically side-by-side (default)")
+	vertLong := fs.Bool("vertical", false, "split vertically side-by-side (default)")
+	horizShort := fs.Bool("h", false, "split horizontally top/bottom")
+	horizLong := fs.Bool("horizontal", false, "split horizontally top/bottom")
+	createNew := fs.Bool("new", false, "create a fresh session immediately instead of opening the session picker")
+	jsonOut := fs.Bool("json", false, "output result as JSON")
+
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{
+		"socket": true,
+		"client": true,
+	})
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+
+	action := "split-v"
+	if (*horizShort || *horizLong) && !(*vertShort || *vertLong) {
+		action = "split-h"
+	}
+	target := ""
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	return sendInteractiveAction(socketPath, *clientID, action, target, *createNew, *jsonOut)
+}
+
+func runUnsplitCmd(socketPath string, args []string) error {
+	fs := flag.NewFlagSet("mplex unsplit", flag.ContinueOnError)
+	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	clientID := fs.String("client", "", "specific client ID to target")
+	jsonOut := fs.Bool("json", false, "output result as JSON")
+
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{
+		"socket": true,
+		"client": true,
+	})
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+	return sendInteractiveAction(socketPath, *clientID, "unsplit", "", false, *jsonOut)
+}
+
+func runFocusCmd(socketPath string, args []string) error {
+	fs := flag.NewFlagSet("mplex focus", flag.ContinueOnError)
+	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	clientID := fs.String("client", "", "specific client ID to target")
+	jsonOut := fs.Bool("json", false, "output result as JSON")
+
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{
+		"socket": true,
+		"client": true,
+	})
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+	dir := "next"
+	if fs.NArg() > 0 {
+		dir = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	}
+	switch dir {
+	case "left", "right", "up", "down", "next", "prev", "l", "r", "u", "d", "n", "p":
+	default:
+		return fmt.Errorf("invalid focus direction %q (expected left, right, up, down, next, or prev)", dir)
+	}
+	return sendInteractiveAction(socketPath, *clientID, "focus", dir, false, *jsonOut)
 }
 
 func runCaptureCmd(socketPath string, args []string) error {
@@ -1331,7 +1542,11 @@ Usage:
   mplex <name>                              Attach to session <name>, creating it if needed
   mplex new [name] [-d] [-c dir] [--json]   Create a new session (optionally: -- <cmd...>)
   mplex attach [name] [--create] [--pick]   Attach to an existing session (switches outer window if inside mplex)
-  mplex switch [name] [--client id] [--json] Open switcher or switch an active window directly to <name>
+  mplex switch [name|-] [--client id] [--json] Open switcher, switch to <name>, or flip to previous (-)
+  mplex last [--client id] [--json]            Flip back and forth to the previous session
+  mplex split [-v|-h] [name|-] [--new]         Split terminal (opens session picker by default)
+  mplex unsplit [--client id] [--json]         Unsplit back to focused pane (keeps other sessions alive)
+  mplex focus <left|right|up|down|next|prev>   Move focus between split panes
   mplex list [--json]                       List active sessions
   mplex status [-q|--name|--json]           Check whether the current shell is inside an mplex session (exits 0 if yes, 1 if no)
   mplex capture <name> [flags]              Read a session's screen/scrollback (--lines, --scrollback, --ansi, -f/--follow, --json)
@@ -1351,8 +1566,13 @@ Usage:
 Flags & Environment:
   --key <spec>            Switcher trigger key (default: ctrl-\, env: MPLEX_KEY)
                           Examples: ctrl-\, ctrl-space, ctrl-], alt-s, none
-                          Use --key=none with a terminal hotkey bound to "mplex switch"
+                          Use --key=none with terminal hotkeys bound to "mplex switch/last/split/unsplit"
                           for 100% zero-byte keyboard interception.
+  --last-key <spec>       Flip to previous session hotkey (default: ctrl-^, env: MPLEX_LAST_KEY)
+  --split-v-key <spec>    Vertical split hotkey (default: alt-|, env: MPLEX_SPLIT_V_KEY)
+  --split-h-key <spec>    Horizontal split hotkey (default: alt--, env: MPLEX_SPLIT_H_KEY)
+  --unsplit-key <spec>    Unsplit hotkey while split (default: alt-z, env: MPLEX_UNSPLIT_KEY)
+  --focus-*-key <spec>    Pane focus keys while split (defaults: alt-left/right/up/down)
   --pick                  Open the session switcher immediately on attach
   --socket <path>         Daemon Unix socket path (env: MPLEX_SOCKET)
   --scrollback <lines>    Max scrollback lines tracked per session (default: 10000)

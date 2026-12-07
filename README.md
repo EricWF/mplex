@@ -68,16 +68,25 @@ curl -sSL https://github.com/EricWF/mplex/releases/latest/download/mplex-darwin-
 
 ## Triggering the Session Switcher
 
-### Option 1: In-band hotkey (default: `Ctrl+\`)
-Press `Ctrl+\` at any time to drop into the fzf-style switcher.
-- Works across legacy encoding, **Kitty keyboard protocol (`CSI u`)**, and **xterm `modifyOtherKeys`** with zero Escape-key lag.
-- Press `Ctrl+\` a second time inside the switcher to send a literal `Ctrl+\` to your session.
-- Customize with `--key` or `MPLEX_KEY` (e.g., `ctrl-space`, `ctrl-]`, `alt-s`, `ctrl-a`).
+### Option 1: In-band hotkeys
+All hotkeys work across legacy encoding, **Kitty keyboard protocol (`CSI u`)**, and **xterm `modifyOtherKeys`** with zero Escape-key lag, and every hotkey is configurable in `config.toml`, env vars, or CLI flags:
 
-### Option 2: Zero-byte interception (out-of-band terminal keybinding)
-Run `mplex` with `--key=none` (or `export MPLEX_KEY=none`) so **literally zero keyboard bytes** are ever intercepted, and bind a native shortcut in your terminal emulator to run `mplex switch` (or simply run `mplex` from inside a session).
+| Default Key | Action | Config Key |
+|---|---|---|
+| `Ctrl+\` | Open the fzf-style session switcher (tap twice for literal `Ctrl+\`) | `key` (`MPLEX_KEY`) |
+| `Ctrl+^` (`Ctrl+6`) | Jump back and forth to the previous session | `last_key` (`MPLEX_LAST_KEY`) |
+| `Alt+\|` | Split vertically side-by-side (opens session picker for the new pane) | `split_v_key` (`MPLEX_SPLIT_V_KEY`) |
+| `Alt+-` | Split horizontally top/bottom (opens session picker for the new pane) | `split_h_key` (`MPLEX_SPLIT_H_KEY`) |
+| `Alt+z` | Unsplit back to focused pane in full native mode (keeps other sessions alive) | `unsplit_key` (`MPLEX_UNSPLIT_KEY`) |
+| `Alt+Arrows` | Move focus between panes *(only intercepted while split; pass through when unsplit)* | `focus_*_key` |
+| `Alt+Shift+Arrows` / drag divider | Resize split panes *(while split)* | — |
 
-For example, in **Ghostty** (`~/.config/ghostty/config`) or **Kitty** / **WezTerm**, bind `Cmd+K` or `Ctrl+Shift+P` to invoke `mplex switch` in the background.
+> **Split-pane fidelity:** Single-pane mode stays 100% transparent native passthrough (`Alt+z` and `Alt+Arrows` pass straight through untouched). While split, `mplex` runs a 60fps synchronized row-diffing compositor preserving truecolor, undercurls, wide glyphs, **OSC 8 clickable hyperlinks**, **Kitty / Sixel / iTerm2 inline graphics**, **OSC 52 clipboard passthrough**, focused-pane **Kitty keyboard protocol / bracketed paste / focus events / cursor shapes**, coordinate-translated mouse forwarding for TUIs, per-pane scrollback scrolling, and per-pane drag-to-select (OSC 52 copy without bleeding across dividers). Unsplitting (`Alt+z`) restores full native single-pane passthrough and remembers the collapsed pane as your previous session so `Ctrl+^` flips right back to it.
+
+### Option 2: Zero-byte interception (out-of-band terminal keybindings)
+Run `mplex` with `--key=none` (or `export MPLEX_KEY=none`) so **literally zero keyboard bytes** are ever intercepted, and bind native shortcuts in your terminal emulator to `mplex switch`, `mplex last` (or `mplex switch -`), `mplex split [-v|-h]`, `mplex unsplit`, and `mplex focus <left|right|up|down|next|prev>`.
+
+For example, in **Ghostty** (`~/.config/ghostty/config`) or **Kitty** / **WezTerm**, bind `Cmd+K` to `mplex switch`, `Cmd+D` to `mplex split -v`, `Cmd+Shift+D` to `mplex split -h`, `Cmd+Shift+Enter` to `mplex unsplit`, and `Ctrl+Tab` to `mplex last`.
 
 ## Switcher Keybindings
 

@@ -13,10 +13,11 @@ import (
 // Frame layout: [1B type][4B big-endian length][payload].
 const (
 	// Fast-path binary frames (zero JSON overhead).
-	MsgStdin  byte = 1
-	MsgStdout byte = 2
-	MsgReplay byte = 3
-	MsgResize byte = 4
+	MsgStdin     byte = 1
+	MsgStdout    byte = 2
+	MsgReplay    byte = 3
+	MsgResize    byte = 4
+	MsgPaneStdin byte = 5
 
 	// Control / RPC frames (JSON payloads).
 	MsgHello               byte = 10
@@ -51,6 +52,14 @@ const (
 	MsgSwitchSession       byte = 39
 	MsgFollowReq           byte = 40
 	MsgFollowResp          byte = 41
+	MsgLayoutReq           byte = 42
+	MsgLayoutResp          byte = 43
+	MsgClientAction        byte = 44
+	MsgClientActionReq     byte = 45
+	MsgClientActionResp    byte = 46
+	MsgPaneStates          byte = 47
+	MsgPaneCopyReq         byte = 48
+	MsgPaneCopyResp        byte = 49
 )
 
 // MaxFrameSize guards against malformed frames (64 MiB allows huge scrollback replays).
@@ -139,6 +148,33 @@ func DecodeResize(payload []byte) (WinSize, error) {
 		XPixel: binary.BigEndian.Uint16(payload[4:6]),
 		YPixel: binary.BigEndian.Uint16(payload[6:8]),
 	}, nil
+}
+
+// EncodePaneStdin packs a target session ID and raw stdin bytes into a fast binary frame:
+// [2B big-endian sessionID length][sessionID][data].
+func EncodePaneStdin(sessionID string, data []byte) []byte {
+	idLen := len(sessionID)
+	if idLen > 0xffff {
+		idLen = 0xffff
+		sessionID = sessionID[:idLen]
+	}
+	buf := make([]byte, 2+idLen+len(data))
+	binary.BigEndian.PutUint16(buf[0:2], uint16(idLen))
+	copy(buf[2:2+idLen], sessionID)
+	copy(buf[2+idLen:], data)
+	return buf
+}
+
+// DecodePaneStdin unpacks a MsgPaneStdin binary payload.
+func DecodePaneStdin(payload []byte) (sessionID string, data []byte, err error) {
+	if len(payload) < 2 {
+		return "", nil, errors.New("invalid pane stdin payload")
+	}
+	idLen := int(binary.BigEndian.Uint16(payload[0:2]))
+	if 2+idLen > len(payload) {
+		return "", nil, errors.New("truncated pane stdin session id")
+	}
+	return string(payload[2 : 2+idLen]), payload[2+idLen:], nil
 }
 
 func writeFull(w io.Writer, buf []byte) error {
@@ -366,4 +402,96 @@ type FollowReq struct {
 type FollowResp struct {
 	Session SessionInfo `json:"session"`
 	Error   string      `json:"error,omitempty"`
+}
+
+// PaneSpec describes one pane in a client's split layout.
+type PaneSpec struct {
+	PaneID       string `json:"pane_id"`
+	SessionID    string `json:"session_id"`
+	Row          int    `json:"row"`          // 0-indexed outer row of pane header
+	Col          int    `json:"col"`          // 0-indexed outer col
+	Rows         int    `json:"rows"`         // total pane rows (header + content)
+	Cols         int    `json:"cols"`         // total pane cols
+	ContentRow   int    `json:"content_row"`  // 0-indexed outer row of content start
+	ContentRows  int    `json:"content_rows"` // PTY rows
+	ContentCols  int    `json:"content_cols"` // PTY cols
+	ScrollOffset int    `json:"scroll_offset,omitempty"`
+	Focused      bool   `json:"focused"`
+}
+
+// DividerSpec describes a 1-cell divider line in the composite layout.
+type DividerSpec struct {
+	Vertical bool `json:"vertical"`
+	Row      int  `json:"row"`
+	Col      int  `json:"col"`
+	Length   int  `json:"length"`
+}
+
+// PaneSelection describes an active drag-selection highlight inside one pane.
+type PaneSelection struct {
+	PaneID   string `json:"pane_id"`
+	StartRow int    `json:"start_row"`
+	StartCol int    `json:"start_col"`
+	EndRow   int    `json:"end_row"`
+	EndCol   int    `json:"end_col"`
+}
+
+type LayoutReq struct {
+	Panes       []PaneSpec     `json:"panes"`
+	Dividers    []DividerSpec  `json:"dividers"`
+	OuterSize   WinSize        `json:"outer_size"`
+	Selection   *PaneSelection `json:"selection,omitempty"`
+	ForceRedraw bool           `json:"force_redraw,omitempty"`
+}
+
+type LayoutResp struct {
+	Sessions map[string]SessionInfo `json:"sessions,omitempty"`
+	Error    string                 `json:"error,omitempty"`
+}
+
+type ClientActionReq struct {
+	ClientID  string `json:"client_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Action    string `json:"action"` // "last", "split-v", "split-h", "unsplit", "focus"
+	Target    string `json:"target,omitempty"`
+	CreateNew bool   `json:"create_new,omitempty"`
+}
+
+type ClientActionResp struct {
+	Client string `json:"client,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+type ClientActionEvent struct {
+	Action    string `json:"action"`
+	Target    string `json:"target,omitempty"`
+	CreateNew bool   `json:"create_new,omitempty"`
+}
+
+type PaneRuntimeState struct {
+	PaneID         string `json:"pane_id"`
+	SessionID      string `json:"session_id"`
+	MouseMode      int    `json:"mouse_mode"`
+	MouseEncoding  int    `json:"mouse_encoding"`
+	InAltScreen    bool   `json:"in_alt_screen"`
+	BracketedPaste bool   `json:"bracketed_paste"`
+	ScrollOffset   int    `json:"scroll_offset"`
+	TotalLines     int    `json:"total_lines"`
+}
+
+type PaneStatesEvent struct {
+	Panes []PaneRuntimeState `json:"panes"`
+}
+
+type PaneCopyReq struct {
+	SessionID    string        `json:"session_id"`
+	Rows         int           `json:"rows"`
+	Cols         int           `json:"cols"`
+	ScrollOffset int           `json:"scroll_offset,omitempty"`
+	Selection    PaneSelection `json:"selection"`
+}
+
+type PaneCopyResp struct {
+	Text  string `json:"text"`
+	Error string `json:"error,omitempty"`
 }

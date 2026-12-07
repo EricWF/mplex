@@ -21,15 +21,24 @@ import (
 )
 
 type effectiveConfig struct {
-	ConfigPath   string `json:"config_path"`
-	ConfigExists bool   `json:"config_exists"`
-	Key          string `json:"key"`
-	Socket       string `json:"socket"`
-	Scrollback   int    `json:"scrollback"`
-	ReplayLines  int    `json:"replay_lines"`
-	AutoUpdate   bool   `json:"auto_update"`
-	WindowTitle  bool   `json:"window_title"`
-	Naming       string `json:"naming"`
+	ConfigPath    string          `json:"config_path"`
+	ConfigExists  bool            `json:"config_exists"`
+	Key           string          `json:"key"`
+	LastKey       string          `json:"last_key"`
+	SplitVKey     string          `json:"split_v_key"`
+	SplitHKey     string          `json:"split_h_key"`
+	UnsplitKey    string          `json:"unsplit_key"`
+	FocusLeftKey  string          `json:"focus_left_key"`
+	FocusRightKey string          `json:"focus_right_key"`
+	FocusUpKey    string          `json:"focus_up_key"`
+	FocusDownKey  string          `json:"focus_down_key"`
+	Socket        string          `json:"socket"`
+	Scrollback    int             `json:"scrollback"`
+	ReplayLines   int             `json:"replay_lines"`
+	AutoUpdate    bool            `json:"auto_update"`
+	WindowTitle   bool            `json:"window_title"`
+	Naming        string          `json:"naming"`
+	ExplicitKeys  map[string]bool `json:"-"`
 }
 
 // loadEffectiveConfig resolves configuration with precedence:
@@ -41,19 +50,35 @@ func loadEffectiveConfig() (effectiveConfig, error) {
 	exists := statErr == nil
 
 	cfg, cfgErr := config.Load(cfgPath)
+	explicit := make(map[string]bool)
+
+	resolveKey := func(name, defVal, cfgVal, envName string) string {
+		val := defVal
+		if cfg.IsSet(name) || cfgVal != "" {
+			val = cfgVal
+			explicit[name] = true
+		}
+		if v := os.Getenv(envName); v != "" {
+			val = v
+			explicit[name] = true
+		}
+		return val
+	}
 
 	socketPath := daemon.DefaultSocketPath()
 	if os.Getenv("MPLEX_SOCKET") == "" && cfg.Socket != "" {
 		socketPath = cfg.Socket
 	}
 
-	keySpec := config.DefaultKey
-	if cfg.Key != "" {
-		keySpec = cfg.Key
-	}
-	if v := os.Getenv("MPLEX_KEY"); v != "" {
-		keySpec = v
-	}
+	keySpec := resolveKey("key", config.DefaultKey, cfg.Key, "MPLEX_KEY")
+	lastKey := resolveKey("last_key", config.DefaultLastKey, cfg.LastKey, "MPLEX_LAST_KEY")
+	splitVKey := resolveKey("split_v_key", config.DefaultSplitVKey, cfg.SplitVKey, "MPLEX_SPLIT_V_KEY")
+	splitHKey := resolveKey("split_h_key", config.DefaultSplitHKey, cfg.SplitHKey, "MPLEX_SPLIT_H_KEY")
+	unsplitKey := resolveKey("unsplit_key", config.DefaultUnsplitKey, cfg.UnsplitKey, "MPLEX_UNSPLIT_KEY")
+	focusLeftKey := resolveKey("focus_left_key", config.DefaultFocusLeftKey, cfg.FocusLeftKey, "MPLEX_FOCUS_LEFT_KEY")
+	focusRightKey := resolveKey("focus_right_key", config.DefaultFocusRightKey, cfg.FocusRightKey, "MPLEX_FOCUS_RIGHT_KEY")
+	focusUpKey := resolveKey("focus_up_key", config.DefaultFocusUpKey, cfg.FocusUpKey, "MPLEX_FOCUS_UP_KEY")
+	focusDownKey := resolveKey("focus_down_key", config.DefaultFocusDownKey, cfg.FocusDownKey, "MPLEX_FOCUS_DOWN_KEY")
 
 	scrollback := config.DefaultScrollback
 	if cfg.Scrollback > 0 {
@@ -101,16 +126,90 @@ func loadEffectiveConfig() (effectiveConfig, error) {
 	}
 
 	return effectiveConfig{
-		ConfigPath:   cfgPath,
-		ConfigExists: exists,
-		Key:          keySpec,
-		Socket:       socketPath,
-		Scrollback:   scrollback,
-		ReplayLines:  replayLines,
-		AutoUpdate:   autoUpdate,
-		WindowTitle:  windowTitle,
-		Naming:       naming,
+		ConfigPath:    cfgPath,
+		ConfigExists:  exists,
+		Key:           keySpec,
+		LastKey:       lastKey,
+		SplitVKey:     splitVKey,
+		SplitHKey:     splitHKey,
+		UnsplitKey:    unsplitKey,
+		FocusLeftKey:  focusLeftKey,
+		FocusRightKey: focusRightKey,
+		FocusUpKey:    focusUpKey,
+		FocusDownKey:  focusDownKey,
+		Socket:        socketPath,
+		Scrollback:    scrollback,
+		ReplayLines:   replayLines,
+		AutoUpdate:    autoUpdate,
+		WindowTitle:   windowTitle,
+		Naming:        naming,
+		ExplicitKeys:  explicit,
 	}, cfgErr
+}
+
+// buildHotkeySet parses all interactive hotkeys from effectiveConfig.
+// When the primary trigger key is disabled ("none"), unconfigured secondary hotkeys
+// also default to disabled so `--key=none` continues to guarantee zero-byte interception.
+func buildHotkeySet(eff effectiveConfig) (client.HotkeySet, error) {
+	sw, err := client.ParseTriggerKey(eff.Key)
+	if err != nil {
+		return client.HotkeySet{}, err
+	}
+	parseOpt := func(name, spec string) (client.TriggerKey, error) {
+		if sw.Disabled && (eff.ExplicitKeys == nil || !eff.ExplicitKeys[name]) {
+			return client.TriggerKey{Disabled: true, Label: "none"}, nil
+		}
+		return client.ParseTriggerKey(spec)
+	}
+
+	lastK, err := parseOpt("last_key", eff.LastKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("last_key: %w", err)
+	}
+	splitVK, err := parseOpt("split_v_key", eff.SplitVKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("split_v_key: %w", err)
+	}
+	splitHK, err := parseOpt("split_h_key", eff.SplitHKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("split_h_key: %w", err)
+	}
+	unsplitK, err := parseOpt("unsplit_key", eff.UnsplitKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("unsplit_key: %w", err)
+	}
+	focusLK, err := parseOpt("focus_left_key", eff.FocusLeftKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("focus_left_key: %w", err)
+	}
+	focusRK, err := parseOpt("focus_right_key", eff.FocusRightKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("focus_right_key: %w", err)
+	}
+	focusUK, err := parseOpt("focus_up_key", eff.FocusUpKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("focus_up_key: %w", err)
+	}
+	focusDK, err := parseOpt("focus_down_key", eff.FocusDownKey)
+	if err != nil {
+		return client.HotkeySet{}, fmt.Errorf("focus_down_key: %w", err)
+	}
+
+	hs := client.HotkeySet{
+		Switcher:   sw,
+		Last:       lastK,
+		SplitV:     splitVK,
+		SplitH:     splitHK,
+		Unsplit:    unsplitK,
+		FocusLeft:  focusLK,
+		FocusRight: focusRK,
+		FocusUp:    focusUK,
+		FocusDown:  focusDK,
+	}
+	if !sw.Disabled || !splitVK.Disabled || !splitHK.Disabled {
+		hs.PopulateDefaultResizeKeys()
+	}
+	return hs, nil
 }
 
 func autoUpdateEnabled() bool {
@@ -186,21 +285,37 @@ func runConfigCmd(eff effectiveConfig, cfgErr error, args []string) error {
 	}
 	fmt.Printf("# Config file: %s (%s)\n", eff.ConfigPath, status)
 	formatted := config.Format(config.Config{
-		Key:         eff.Key,
-		Socket:      eff.Socket,
-		Scrollback:  eff.Scrollback,
-		ReplayLines: eff.ReplayLines,
-		AutoUpdate:  config.BoolPtr(eff.AutoUpdate),
-		WindowTitle: config.BoolPtr(eff.WindowTitle),
-		Naming:      eff.Naming,
+		Key:           eff.Key,
+		LastKey:       eff.LastKey,
+		SplitVKey:     eff.SplitVKey,
+		SplitHKey:     eff.SplitHKey,
+		UnsplitKey:    eff.UnsplitKey,
+		FocusLeftKey:  eff.FocusLeftKey,
+		FocusRightKey: eff.FocusRightKey,
+		FocusUpKey:    eff.FocusUpKey,
+		FocusDownKey:  eff.FocusDownKey,
+		Socket:        eff.Socket,
+		Scrollback:    eff.Scrollback,
+		ReplayLines:   eff.ReplayLines,
+		AutoUpdate:    config.BoolPtr(eff.AutoUpdate),
+		WindowTitle:   config.BoolPtr(eff.WindowTitle),
+		Naming:        eff.Naming,
 		Set: map[string]bool{
-			"key":          true,
-			"socket":       true,
-			"scrollback":   true,
-			"replay_lines": true,
-			"auto_update":  true,
-			"window_title": true,
-			"naming":       true,
+			"key":             true,
+			"last_key":        true,
+			"split_v_key":     true,
+			"split_h_key":     true,
+			"unsplit_key":     true,
+			"focus_left_key":  true,
+			"focus_right_key": true,
+			"focus_up_key":    true,
+			"focus_down_key":  true,
+			"socket":          true,
+			"scrollback":      true,
+			"replay_lines":    true,
+			"auto_update":     true,
+			"window_title":    true,
+			"naming":          true,
 		},
 	})
 	fmt.Print(formatted)

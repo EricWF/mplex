@@ -55,7 +55,7 @@ function __mplex_needs_command
     set -l i 2
     while test $i -le (count $cmd)
         switch $cmd[$i]
-            case --socket --key --scrollback --replay-lines --naming
+            case --socket --key --last-key --split-v-key --split-h-key --unsplit-key --focus-left-key --focus-right-key --focus-up-key --focus-down-key --scrollback --replay-lines --naming
                 set i (math $i + 2)
                 continue
             case '-*'
@@ -73,7 +73,7 @@ function __mplex_using_command
     set -l i 2
     while test $i -le (count $cmd)
         switch $cmd[$i]
-            case --socket --key --scrollback --replay-lines --naming
+            case --socket --key --last-key --split-v-key --split-h-key --unsplit-key --focus-left-key --focus-right-key --focus-up-key --focus-down-key --scrollback --replay-lines --naming
                 set i (math $i + 2)
                 continue
             case '-*'
@@ -92,6 +92,14 @@ complete -c mplex -f
 # Global flags
 complete -c mplex -n __mplex_needs_command -l socket -r -F -d 'Daemon Unix socket path'
 complete -c mplex -n __mplex_needs_command -l key -r -d 'Switcher trigger key'
+complete -c mplex -n __mplex_needs_command -l last-key -r -d 'Jump back to previous session hotkey'
+complete -c mplex -n __mplex_needs_command -l split-v-key -r -d 'Vertical split hotkey'
+complete -c mplex -n __mplex_needs_command -l split-h-key -r -d 'Horizontal split hotkey'
+complete -c mplex -n __mplex_needs_command -l unsplit-key -r -d 'Unsplit hotkey'
+complete -c mplex -n __mplex_needs_command -l focus-left-key -r -d 'Focus left pane hotkey'
+complete -c mplex -n __mplex_needs_command -l focus-right-key -r -d 'Focus right pane hotkey'
+complete -c mplex -n __mplex_needs_command -l focus-up-key -r -d 'Focus up pane hotkey'
+complete -c mplex -n __mplex_needs_command -l focus-down-key -r -d 'Focus down pane hotkey'
 complete -c mplex -n __mplex_needs_command -l scrollback -r -d 'Max scrollback lines per session'
 complete -c mplex -n __mplex_needs_command -l replay-lines -r -d 'Max scrollback lines replayed on switch'
 complete -c mplex -n __mplex_needs_command -l window-title -d 'Tag outer terminal window title with [session]'
@@ -105,6 +113,10 @@ complete -c mplex -n __mplex_needs_command -l help -d 'Show help information'
 complete -c mplex -n __mplex_needs_command -a new -d 'Create a new session'
 complete -c mplex -n __mplex_needs_command -a attach -d 'Attach to an existing session'
 complete -c mplex -n __mplex_needs_command -a switch -d 'Open switcher or switch active window'
+complete -c mplex -n __mplex_needs_command -a last -d 'Flip back and forth to previous session'
+complete -c mplex -n __mplex_needs_command -a split -d 'Split terminal (opens session picker by default)'
+complete -c mplex -n __mplex_needs_command -a unsplit -d 'Unsplit back to focused pane'
+complete -c mplex -n __mplex_needs_command -a focus -d 'Move focus between split panes'
 complete -c mplex -n __mplex_needs_command -a list -d 'List active sessions'
 complete -c mplex -n __mplex_needs_command -a status -d 'Check if current shell is inside an mplex session'
 complete -c mplex -n __mplex_needs_command -a whoami -d 'Check if current shell is inside an mplex session'
@@ -148,6 +160,31 @@ complete -c mplex -n '__mplex_using_command switch s pick' -l client -r -d 'Targ
 complete -c mplex -n '__mplex_using_command switch s pick' -l json -d 'Output result as JSON'
 complete -c mplex -n '__mplex_using_command switch s pick' -l socket -r -F -d 'Daemon Unix socket path'
 complete -c mplex -n '__mplex_using_command switch s pick' -a '(__mplex_sessions)'
+
+# last
+complete -c mplex -n '__mplex_using_command last' -l client -r -d 'Target client ID'
+complete -c mplex -n '__mplex_using_command last' -l json -d 'Output result as JSON'
+complete -c mplex -n '__mplex_using_command last' -l socket -r -F -d 'Daemon Unix socket path'
+
+# split
+complete -c mplex -n '__mplex_using_command split' -s v -l vertical -d 'Split vertically side-by-side (default)'
+complete -c mplex -n '__mplex_using_command split' -s h -l horizontal -d 'Split horizontally top/bottom'
+complete -c mplex -n '__mplex_using_command split' -l new -d 'Create a fresh session immediately'
+complete -c mplex -n '__mplex_using_command split' -l client -r -d 'Target client ID'
+complete -c mplex -n '__mplex_using_command split' -l json -d 'Output result as JSON'
+complete -c mplex -n '__mplex_using_command split' -l socket -r -F -d 'Daemon Unix socket path'
+complete -c mplex -n '__mplex_using_command split' -a '(__mplex_sessions)'
+
+# unsplit
+complete -c mplex -n '__mplex_using_command unsplit' -l client -r -d 'Target client ID'
+complete -c mplex -n '__mplex_using_command unsplit' -l json -d 'Output result as JSON'
+complete -c mplex -n '__mplex_using_command unsplit' -l socket -r -F -d 'Daemon Unix socket path'
+
+# focus
+complete -c mplex -n '__mplex_using_command focus' -l client -r -d 'Target client ID'
+complete -c mplex -n '__mplex_using_command focus' -l json -d 'Output result as JSON'
+complete -c mplex -n '__mplex_using_command focus' -l socket -r -F -d 'Daemon Unix socket path'
+complete -c mplex -n '__mplex_using_command focus' -a 'left right up down next prev' -d 'Direction'
 
 # list
 complete -c mplex -n '__mplex_using_command list ls' -l json -d 'Output sessions as JSON'
@@ -292,6 +329,10 @@ _mplex() {
         'new:Create a new session'
         'attach:Attach to an existing session'
         'switch:Open switcher or switch active window'
+        'last:Flip back and forth to previous session'
+        'split:Split terminal (opens session picker by default)'
+        'unsplit:Unsplit back to focused pane'
+        'focus:Move focus between split panes'
         'list:List active sessions'
         'status:Check if current shell is inside an mplex session'
         'whoami:Check if current shell is inside an mplex session'
@@ -317,6 +358,14 @@ _mplex() {
     _arguments -C \
         '--socket=[Daemon Unix socket path]:socket file:_files' \
         '--key=[Switcher trigger key]:key spec:' \
+        '--last-key=[Flip to previous session hotkey]:key spec:' \
+        '--split-v-key=[Vertical split hotkey]:key spec:' \
+        '--split-h-key=[Horizontal split hotkey]:key spec:' \
+        '--unsplit-key=[Unsplit hotkey]:key spec:' \
+        '--focus-left-key=[Focus left pane hotkey]:key spec:' \
+        '--focus-right-key=[Focus right pane hotkey]:key spec:' \
+        '--focus-up-key=[Focus up pane hotkey]:key spec:' \
+        '--focus-down-key=[Focus down pane hotkey]:key spec:' \
         '--scrollback=[Max scrollback lines per session]:lines:' \
         '--replay-lines=[Max scrollback lines replayed on switch]:lines:' \
         '--window-title[Tag outer terminal window title with session name]' \
@@ -359,6 +408,35 @@ _mplex() {
                         '--json[Output result as JSON]' \
                         '--socket=[Daemon Unix socket path]:socket file:_files' \
                         '1:session:_mplex_sessions'
+                    ;;
+                last)
+                    _arguments \
+                        '--client=[Target client ID]:client id:' \
+                        '--json[Output result as JSON]' \
+                        '--socket=[Daemon Unix socket path]:socket file:_files'
+                    ;;
+                split)
+                    _arguments \
+                        '(-v --vertical)'{-v,--vertical}'[Split vertically side-by-side (default)]' \
+                        '(-h --horizontal)'{-h,--horizontal}'[Split horizontally top/bottom]' \
+                        '--new[Create a fresh session immediately]' \
+                        '--client=[Target client ID]:client id:' \
+                        '--json[Output result as JSON]' \
+                        '--socket=[Daemon Unix socket path]:socket file:_files' \
+                        '1:session:_mplex_sessions'
+                    ;;
+                unsplit)
+                    _arguments \
+                        '--client=[Target client ID]:client id:' \
+                        '--json[Output result as JSON]' \
+                        '--socket=[Daemon Unix socket path]:socket file:_files'
+                    ;;
+                focus)
+                    _arguments \
+                        '--client=[Target client ID]:client id:' \
+                        '--json[Output result as JSON]' \
+                        '--socket=[Daemon Unix socket path]:socket file:_files' \
+                        '1:direction:(left right up down next prev)'
                     ;;
                 list|ls)
                     _arguments \
@@ -513,7 +591,7 @@ _mplex_completions() {
                 (( i++ ))
                 continue
                 ;;
-            --key|--scrollback|--replay-lines|--naming)
+            --key|--last-key|--split-v-key|--split-h-key|--unsplit-key|--focus-left-key|--focus-right-key|--focus-up-key|--focus-down-key|--scrollback|--replay-lines|--naming)
                 (( i += 2 ))
                 continue
                 ;;
@@ -554,8 +632,8 @@ _mplex_completions() {
             ;;
     esac
 
-    local global_flags="--socket --key --scrollback --replay-lines --window-title --naming --pick --nested --version --help"
-    local commands="new attach switch list status whoami capture read logs send follow wait mcp rename kill detach save restore config completion update version help"
+    local global_flags="--socket --key --last-key --split-v-key --split-h-key --unsplit-key --focus-left-key --focus-right-key --focus-up-key --focus-down-key --scrollback --replay-lines --window-title --naming --pick --nested --version --help"
+    local commands="new attach switch last split unsplit focus list status whoami capture read logs send follow wait mcp rename kill detach save restore config completion update version help"
 
     local sessions=""
     _mplex_load_sessions() {
@@ -591,6 +669,21 @@ _mplex_completions() {
         switch|s|pick)
             flags="--client --json --socket"
             complete_sessions=1
+            ;;
+        last|unsplit)
+            flags="--client --json --socket"
+            ;;
+        split)
+            flags="-v --vertical -h --horizontal --new --client --json --socket"
+            complete_sessions=1
+            ;;
+        focus)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--client --json --socket" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "left right up down next prev" -- "$cur") )
+            fi
+            return 0
             ;;
         list|ls)
             flags="--json --socket"

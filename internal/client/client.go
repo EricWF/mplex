@@ -12,6 +12,7 @@ import (
 	"github.com/creack/pty"
 	"golang.org/x/term"
 
+	"github.com/EricWF/mplex/internal/layout"
 	"github.com/EricWF/mplex/internal/protocol"
 	"github.com/EricWF/mplex/internal/switcher"
 	"github.com/EricWF/mplex/internal/vt"
@@ -21,7 +22,8 @@ import (
 type Options struct {
 	SocketPath      string
 	Trigger         TriggerKey
-	InitialTarget   string // optional session name/ID to attach immediately
+	Hotkeys         HotkeySet // optional full hotkey set (if Switcher is zero, falls back to Trigger)
+	InitialTarget   string    // optional session name/ID to attach immediately
 	CreateIfMissing bool
 	CreateName      string
 	CreateCwd       string
@@ -93,11 +95,21 @@ func RunInteractive(opts Options) error {
 	signal.Notify(termSigCh, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(termSigCh)
 
+	// Resolve effective hotkey set (backwards-compatible with callers setting only opts.Trigger).
+	hotkeys := opts.Hotkeys
+	if hotkeys.Switcher.Label == "" && !hotkeys.Switcher.Disabled && (opts.Trigger.Label != "" || opts.Trigger.Disabled) {
+		hotkeys.Switcher = opts.Trigger
+	}
+	if !hotkeys.Switcher.Disabled || !hotkeys.SplitV.Disabled || !hotkeys.SplitH.Disabled {
+		hotkeys.PopulateDefaultResizeKeys()
+	}
+
 	// Shared state between stdin goroutine and main loop.
 	var (
-		inSwitcher atomic.Bool
-		sizeMu     sync.Mutex
-		curSize    = sz
+		inSwitcher  atomic.Bool
+		inSplitMode atomic.Bool
+		sizeMu      sync.Mutex
+		curSize     = sz
 	)
 
 	getSize := func() protocol.WinSize {
@@ -109,7 +121,10 @@ func RunInteractive(opts Options) error {
 	switcherInputCh := make(chan []byte, 64)
 	switcherResizeCh := make(chan protocol.WinSize, 8)
 	switcherRefreshCh := make(chan string, 8)
+	splitResizeCh := make(chan protocol.WinSize, 8)
+	splitInputCh := make(chan []byte, 64)
 	triggerOpenCh := make(chan []byte, 4)
+	hotkeyActionCh := make(chan HotkeyAction, 16)
 	stdinErrCh := make(chan error, 1)
 
 	// Resize forwarder goroutine.
@@ -128,6 +143,11 @@ func RunInteractive(opts Options) error {
 				if inSwitcher.Load() {
 					select {
 					case switcherResizeCh <- nsz:
+					default:
+					}
+				} else if inSplitMode.Load() {
+					select {
+					case splitResizeCh <- nsz:
 					default:
 					}
 				} else {
@@ -155,26 +175,51 @@ func RunInteractive(opts Options) error {
 							continue
 						}
 
-						before, matched, after, found := opts.Trigger.Match(chunk)
-						if !found {
-							if sendErr := rc.SendStdin(chunk); sendErr != nil {
-								stdinErrCh <- sendErr
-								return
+						sendPlain := func(data []byte) bool {
+							if len(data) == 0 {
+								return true
 							}
-							continue
+							if inSplitMode.Load() {
+								cp := append([]byte(nil), data...)
+								splitInputCh <- cp
+								return true
+							}
+							if sendErr := rc.SendStdin(data); sendErr != nil {
+								stdinErrCh <- sendErr
+								return false
+							}
+							return true
 						}
 
-						if len(before) > 0 {
-							_ = rc.SendStdin(before)
-						}
-						// Switch routing immediately so subsequent keystrokes go into switcher!
-						inSwitcher.Store(true)
-						select {
-						case triggerOpenCh <- matched:
-						default:
-						}
-						if len(after) > 0 {
-							switcherInputCh <- after
+						rem := chunk
+						for len(rem) > 0 {
+							act, before, matched, after, found := hotkeys.Match(rem, inSplitMode.Load())
+							if !found {
+								if !sendPlain(rem) {
+									return
+								}
+								break
+							}
+							if !sendPlain(before) {
+								return
+							}
+							if act == HotkeySwitcher {
+								// Switch routing immediately so subsequent keystrokes go into switcher!
+								inSwitcher.Store(true)
+								select {
+								case triggerOpenCh <- matched:
+								default:
+								}
+								if len(after) > 0 {
+									switcherInputCh <- append([]byte(nil), after...)
+								}
+								break
+							}
+							select {
+							case hotkeyActionCh <- act:
+							default:
+							}
+							rem = after
 						}
 					}
 					if err != nil {
@@ -190,9 +235,40 @@ func RunInteractive(opts Options) error {
 		currentSession protocol.SessionInfo
 		hasSession     bool
 		lastSessionID  string
+		split          = newSplitController()
 	)
 
+	syncSplitWindowTitle := func() {
+		if !opts.WindowTitle || !split.isActive() {
+			return
+		}
+		if info, ok := split.focusedSessionInfo(); ok {
+			rc.UpdateWindowTitle(info.Name, info.Title)
+		}
+	}
+
+	applySplitLayout := func(forceRedraw bool) error {
+		if !split.isActive() {
+			inSplitMode.Store(false)
+			return nil
+		}
+		rc.SetSuppressOutput(false)
+		resp, err := rc.SetLayout(split.buildLayoutReq(getSize(), forceRedraw))
+		if err != nil {
+			return err
+		}
+		split.updateSessionInfos(resp.Sessions)
+		inSplitMode.Store(true)
+		if info, ok := split.focusedSessionInfo(); ok {
+			currentSession = info
+			hasSession = true
+		}
+		syncSplitWindowTitle()
+		return nil
+	}
+
 	attachSession := func(target string) error {
+		inSplitMode.Store(false)
 		rc.SetSuppressOutput(false)
 		resp, err := rc.Attach(protocol.AttachReq{
 			Target:      target,
@@ -210,17 +286,29 @@ func RunInteractive(opts Options) error {
 		return nil
 	}
 
-	createAndAttach := func(name, cwd string, cmd []string) error {
-		if cwd == "" {
-			if hasSession && currentSession.Cwd != "" {
-				cwd = currentSession.Cwd
-			} else if opts.CreateCwd != "" {
-				cwd = opts.CreateCwd
-			} else if wd, err := os.Getwd(); err == nil {
-				cwd = wd
+	defaultNewCwd := func() string {
+		if split.isActive() {
+			if info, ok := split.focusedSessionInfo(); ok && info.Cwd != "" {
+				return info.Cwd
 			}
 		}
-		sess, err := rc.Create(protocol.CreateReq{
+		if hasSession && currentSession.Cwd != "" {
+			return currentSession.Cwd
+		}
+		if opts.CreateCwd != "" {
+			return opts.CreateCwd
+		}
+		if wd, err := os.Getwd(); err == nil {
+			return wd
+		}
+		return ""
+	}
+
+	createSession := func(name, cwd string, cmd []string) (protocol.SessionInfo, error) {
+		if cwd == "" {
+			cwd = defaultNewCwd()
+		}
+		return rc.Create(protocol.CreateReq{
 			Name:       name,
 			Cwd:        cwd,
 			Shell:      os.Getenv("SHELL"),
@@ -230,10 +318,112 @@ func RunInteractive(opts Options) error {
 			Scrollback: opts.Scrollback,
 			NamingMode: opts.NamingMode,
 		})
+	}
+
+	createAndAttach := func(name, cwd string, cmd []string) error {
+		sess, err := createSession(name, cwd, cmd)
 		if err != nil {
 			return err
 		}
 		return attachSession(sess.ID)
+	}
+
+	unsplitToFocused := func() error {
+		if !split.isActive() {
+			return nil
+		}
+		survivingID := split.focusedSessionID()
+		otherID := split.lastOtherSession(survivingID)
+		split.reset()
+		inSplitMode.Store(false)
+		drainBytes(splitInputCh)
+		drainWinSizes(splitResizeCh)
+		_, _ = rc.SetLayout(protocol.LayoutReq{OuterSize: getSize()})
+		if survivingID == "" {
+			hasSession = false
+			currentSession = protocol.SessionInfo{}
+			return nil
+		}
+		if err := attachSession(survivingID); err != nil {
+			return err
+		}
+		if otherID != "" && otherID != survivingID {
+			lastSessionID = otherID
+		}
+		return nil
+	}
+
+	switchToLastSession := func() error {
+		sessions, err := rc.List()
+		if err != nil || len(sessions) < 2 {
+			return err
+		}
+		alive := make(map[string]protocol.SessionInfo, len(sessions))
+		for _, s := range sessions {
+			alive[s.ID] = s
+		}
+
+		if split.isActive() {
+			curID := split.focusedSessionID()
+			vis := split.visibleSessionSet()
+
+			tryTarget := func(cand string) (handled bool, err error) {
+				if cand == "" || cand == curID {
+					return false, nil
+				}
+				if _, ok := alive[cand]; !ok {
+					return false, nil
+				}
+				if pID, inSplit := split.tree.FindPaneBySession(cand); inSplit {
+					if split.focusPane(pID) {
+						return true, applySplitLayout(false)
+					}
+					return false, nil
+				}
+				split.setFocusedSession(cand)
+				lastSessionID = curID
+				return true, applySplitLayout(true)
+			}
+
+			if handled, err := tryTarget(split.paneLastSession[split.focusedPaneID]); handled || err != nil {
+				return err
+			}
+			if handled, err := tryTarget(lastSessionID); handled || err != nil {
+				return err
+			}
+			// Fallback: first detached session not already displayed in another pane.
+			for _, s := range sessions {
+				if !vis[s.ID] && !s.Attached {
+					return func() error {
+						split.setFocusedSession(s.ID)
+						lastSessionID = curID
+						return applySplitLayout(true)
+					}()
+				}
+			}
+			// If all other sessions are already in panes of this split, toggle focus to the previous pane.
+			if other := split.lastOtherSession(curID); other != "" {
+				if pID, ok := split.tree.FindPaneBySession(other); ok && split.focusPane(pID) {
+					return applySplitLayout(false)
+				}
+			}
+			return nil
+		}
+
+		// Single-pane mode: flip between currentSession and lastSessionID!
+		curID := currentSession.ID
+		if lastSessionID != "" && lastSessionID != curID {
+			if _, ok := alive[lastSessionID]; ok {
+				return attachSession(lastSessionID)
+			}
+		}
+		// Fallback: first detached session other than current.
+		for _, s := range sessions {
+			if s.ID != curID && !s.Attached {
+				return attachSession(s.ID)
+			}
+		}
+		return nil
 	}
 
 	type switcherOpts struct {
@@ -242,6 +432,8 @@ func RunInteractive(opts Options) error {
 		preferCreate bool
 		exitOnEsc    bool
 		openedWith   []byte
+		splitMode    bool
+		splitDir     layout.Direction
 	}
 
 	runSwitcher := func(sopt switcherOpts) (exitClient bool, err error) {
@@ -250,7 +442,7 @@ func RunInteractive(opts Options) error {
 			startStdinReader()
 			rc.SetSuppressOutput(true)
 			clearKittyAlt := false
-			if hasSession {
+			if hasSession || split.isActive() {
 				if pResp, pErr := rc.PauseWithResp(true); pErr == nil {
 					clearKittyAlt = pResp.HasKittyGraphics
 				}
@@ -260,12 +452,7 @@ func RunInteractive(opts Options) error {
 			drainWinSizes(switcherResizeCh)
 			drainStrings(switcherRefreshCh)
 
-			defaultCwd := opts.CreateCwd
-			if hasSession && currentSession.Cwd != "" {
-				defaultCwd = currentSession.Cwd
-			} else if defaultCwd == "" {
-				defaultCwd, _ = os.Getwd()
-			}
+			defaultCwd := defaultNewCwd()
 
 			// Forward async daemon events (stolen/exited/forced-detach/disconnect)
 			// into the open switcher so the UI updates live and never freezes.
@@ -277,16 +464,25 @@ func RunInteractive(opts Options) error {
 				killedCurrent      atomic.Bool
 				lostNoticeMu       sync.Mutex
 				lostNotice         string
+				lostSplitIDs       []string
 				forcedDetachReason string
 				daemonDisconnected atomic.Bool
 				termSigReceived    atomic.Bool
 			)
+			wasSplit := split.isActive()
+			splitVis := split.visibleSessionSet()
 			trackedSessID := ""
 			trackedSessName := ""
-			if hasSession {
+			if wasSplit {
+				trackedSessID = split.focusedSessionID()
+				if info, ok := split.focusedSessionInfo(); ok {
+					trackedSessName = info.Name
+				}
+			} else if hasSession {
 				trackedSessID = currentSession.ID
 				trackedSessName = currentSession.Name
 			}
+
 			go func() {
 				defer close(forwardDone)
 				for {
@@ -322,6 +518,20 @@ func RunInteractive(opts Options) error {
 							}
 							return
 						}
+						if wasSplit {
+							if ev.SessionID != "" && splitVis[ev.SessionID] {
+								notice := stolenNotice(ev, ev.SessionName)
+								lostNoticeMu.Lock()
+								lostSplitIDs = append(lostSplitIDs, ev.SessionID)
+								lostNotice = notice
+								lostNoticeMu.Unlock()
+								select {
+								case eventCh <- switcher.ExternalEvent{Kind: switcher.EventRefresh, Notice: notice}:
+								default:
+								}
+							}
+							continue
+						}
 						if trackedSessID != "" && ev.SessionID != "" && ev.SessionID != trackedSessID {
 							continue
 						}
@@ -338,6 +548,20 @@ func RunInteractive(opts Options) error {
 						default:
 						}
 					case ev := <-rc.SessionExitedCh:
+						if wasSplit {
+							if ev.SessionID != "" && splitVis[ev.SessionID] {
+								notice := fmt.Sprintf("Session %q exited (code %d)", ev.SessionName, ev.ExitCode)
+								lostNoticeMu.Lock()
+								lostSplitIDs = append(lostSplitIDs, ev.SessionID)
+								lostNotice = notice
+								lostNoticeMu.Unlock()
+								select {
+								case eventCh <- switcher.ExternalEvent{Kind: switcher.EventRefresh, Notice: notice}:
+								default:
+								}
+							}
+							continue
+						}
 						if trackedSessID == "" || ev.SessionID != trackedSessID {
 							continue
 						}
@@ -357,45 +581,81 @@ func RunInteractive(opts Options) error {
 				}
 			}()
 
+			swCurID := trackedSessID
+			swLastID := lastSessionID
+			if wasSplit {
+				if pl := split.paneLastSession[split.focusedPaneID]; pl != "" {
+					swLastID = pl
+				}
+			}
+			var excludeIDs map[string]bool
+			if sopt.splitMode {
+				// Hide sessions already open in this window's pane(s) when choosing a session for a new split pane.
+				swCurID = ""
+				excludeIDs = make(map[string]bool)
+				if wasSplit {
+					for id := range splitVis {
+						excludeIDs[id] = true
+					}
+				} else if hasSession && currentSession.ID != "" {
+					excludeIDs[currentSession.ID] = true
+				}
+			}
+
 			s := getSize()
 			res := switcher.Run(switcher.Config{
-				CurrentSessionID: currentSession.ID,
-				LastSessionID:    lastSessionID,
-				TriggerLabel:     opts.Trigger.Label,
-				Notice:           sopt.notice,
-				DefaultCwd:       defaultCwd,
-				Rows:             int(s.Rows),
-				Cols:             int(s.Cols),
-				AllowCancel:      sopt.allowCancel && hasSession,
-				PreferCreate:     sopt.preferCreate,
-				ExitOnEsc:        sopt.exitOnEsc,
-				ClearKittyAlt:    clearKittyAlt,
-				InputCh:          switcherInputCh,
-				ResizeCh:         switcherResizeCh,
-				RefreshCh:        switcherRefreshCh,
-				EventCh:          eventCh,
-				Out:              rc.StdoutWriter(),
+				CurrentSessionID:  swCurID,
+				LastSessionID:     swLastID,
+				ExcludeSessionIDs: excludeIDs,
+				TriggerLabel:      hotkeys.Switcher.Label,
+				Notice:            sopt.notice,
+				DefaultCwd:        defaultCwd,
+				Rows:              int(s.Rows),
+				Cols:              int(s.Cols),
+				AllowCancel:       sopt.allowCancel && (hasSession || wasSplit),
+				PreferCreate:      sopt.preferCreate,
+				ExitOnEsc:         sopt.exitOnEsc,
+				ClearKittyAlt:     clearKittyAlt,
+				InputCh:           switcherInputCh,
+				ResizeCh:          switcherResizeCh,
+				RefreshCh:         switcherRefreshCh,
+				EventCh:           eventCh,
+				Out:               rc.StdoutWriter(),
 				Callbacks: switcher.Callbacks{
 					ListSessions:       rc.List,
 					GetPreview:         rc.Preview,
 					GetPreviewScrolled: rc.PreviewScrolled,
 					KillSession: func(target string) error {
 						_, err := rc.Kill(target, false)
-						if err == nil && trackedSessID != "" && target == trackedSessID {
-							killedCurrent.Store(true)
+						if err == nil {
+							if wasSplit && splitVis[target] {
+								lostNoticeMu.Lock()
+								lostSplitIDs = append(lostSplitIDs, target)
+								lostNoticeMu.Unlock()
+							} else if trackedSessID != "" && target == trackedSessID {
+								killedCurrent.Store(true)
+							}
 						}
 						return err
 					},
 					Rename: func(target, newName string) (protocol.SessionInfo, error) {
 						sess, err := rc.Rename(target, newName)
-						if err == nil && hasSession && sess.ID == currentSession.ID {
-							currentSession = sess
-							rc.UpdateWindowTitle(sess.Name, sess.Title)
+						if err == nil {
+							if wasSplit {
+								split.paneInfos[sess.ID] = sess
+								if sess.ID == split.focusedSessionID() {
+									currentSession = sess
+									rc.UpdateWindowTitle(sess.Name, sess.Title)
+								}
+							} else if hasSession && sess.ID == currentSession.ID {
+								currentSession = sess
+								rc.UpdateWindowTitle(sess.Name, sess.Title)
+							}
 						}
 						return sess, err
 					},
 					MatchTrigger: func(chunk []byte) ([]byte, bool) {
-						before, matched, after, ok := opts.Trigger.Match(chunk)
+						before, matched, after, ok := hotkeys.Switcher.Match(chunk)
 						if ok && len(before) == 0 && len(after) == 0 {
 							return matched, true
 						}
@@ -410,7 +670,7 @@ func RunInteractive(opts Options) error {
 			if termSigReceived.Load() {
 				inSwitcher.Store(false)
 				rc.WriteStdoutRaw([]byte("\x1b[?1049l"))
-				if hasSession {
+				if hasSession || split.isActive() {
 					_ = rc.Detach("", "")
 				}
 				return true, nil
@@ -433,6 +693,7 @@ func RunInteractive(opts Options) error {
 			lostNoticeMu.Lock()
 			fdReason := forcedDetachReason
 			lNotice := lostNotice
+			lostSplits := append([]string(nil), lostSplitIDs...)
 			lostNoticeMu.Unlock()
 			if fdReason != "" {
 				inSwitcher.Store(false)
@@ -441,7 +702,26 @@ func RunInteractive(opts Options) error {
 				return true, nil
 			}
 
-			if sessionLost.Load() || killedCurrent.Load() {
+			// Reconcile any split panes that exited/were stolen/killed while switcher was open.
+			if wasSplit && len(lostSplits) > 0 {
+				for _, lid := range lostSplits {
+					_, rem, surv := split.removeSession(lid)
+					if rem == 1 && surv != "" {
+						// Down to 1 pane: keep surviving session ID ready to restore cleanly.
+						split.reset()
+						inSplitMode.Store(false)
+						currentSession = protocol.SessionInfo{ID: surv}
+						hasSession = true
+					} else if rem == 0 {
+						split.reset()
+						inSplitMode.Store(false)
+						hasSession = false
+						currentSession = protocol.SessionInfo{}
+					}
+				}
+			}
+
+			if !wasSplit && (sessionLost.Load() || killedCurrent.Load()) {
 				if hasSession {
 					lastSessionID = currentSession.ID
 				}
@@ -451,7 +731,7 @@ func RunInteractive(opts Options) error {
 
 			// If the active session was killed/stolen/exited while switcher was open,
 			// never try to restore a gone session.
-			if res.Action == switcher.ActionCancel && !hasSession {
+			if res.Action == switcher.ActionCancel && !hasSession && !split.isActive() {
 				if lNotice != "" {
 					sopt = switcherOpts{
 						notice:       lNotice,
@@ -464,11 +744,73 @@ func RunInteractive(opts Options) error {
 				res.Action = switcher.ActionDetach
 			}
 
+			// Helper to finalize a split operation with targetSessionID.
+			applyNewSplit := func(targetSessionID string) error {
+				if split.isActive() {
+					if pID, exists := split.tree.FindPaneBySession(targetSessionID); exists {
+						split.focusPane(pID)
+						return applySplitLayout(true)
+					}
+					if !split.splitFocused(sopt.splitDir, targetSessionID) {
+						return fmt.Errorf("could not split focused pane")
+					}
+					return applySplitLayout(true)
+				}
+				if !hasSession || currentSession.ID == "" {
+					return attachSession(targetSessionID)
+				}
+				if targetSessionID == currentSession.ID {
+					return attachSession(targetSessionID)
+				}
+				if !split.startFromSingle(currentSession, sopt.splitDir, targetSessionID) {
+					return fmt.Errorf("could not create split layout")
+				}
+				return applySplitLayout(true)
+			}
+
 			switch res.Action {
 			case switcher.ActionCancel, switcher.ActionSendLiteral:
 				dropped := rc.ConsumeDroppedFlag()
 				rc.SetSuppressOutput(false)
 				inSwitcher.Store(false)
+
+				if split.isActive() {
+					if err := applySplitLayout(true); err != nil {
+						sopt = switcherOpts{
+							notice:       "Could not restore split: " + err.Error(),
+							allowCancel:  false,
+							preferCreate: true,
+							exitOnEsc:    true,
+						}
+						continue
+					}
+					if res.Action == switcher.ActionSendLiteral {
+						lit := sopt.openedWith
+						if len(lit) == 0 {
+							lit = res.Literal
+						}
+						if len(lit) > 0 {
+							_ = rc.SendPaneStdin(split.focusedSessionID(), lit)
+						}
+					}
+					return false, nil
+				}
+
+				if wasSplit && hasSession && currentSession.ID != "" {
+					// Split collapsed down to 1 surviving session while switcher was open -> attach natively.
+					_, _ = rc.SetLayout(protocol.LayoutReq{OuterSize: getSize()})
+					if err := attachSession(currentSession.ID); err != nil {
+						sopt = switcherOpts{
+							notice:       "Could not attach: " + err.Error(),
+							allowCancel:  false,
+							preferCreate: true,
+							exitOnEsc:    true,
+						}
+						continue
+					}
+					return false, nil
+				}
+
 				restResp, err := rc.Restore(protocol.RestoreReq{
 					Size:        getSize(),
 					ReplayLines: opts.ReplayLines,
@@ -525,6 +867,34 @@ func RunInteractive(opts Options) error {
 
 			case switcher.ActionSelect:
 				inSwitcher.Store(false)
+				if sopt.splitMode {
+					if err := applyNewSplit(res.Target); err != nil {
+						sopt.notice = "Could not split: " + err.Error()
+						continue
+					}
+					return false, nil
+				}
+				if split.isActive() {
+					if pID, inSplit := split.tree.FindPaneBySession(res.Target); inSplit {
+						split.focusPane(pID)
+					} else {
+						prevID := split.focusedSessionID()
+						split.setFocusedSession(res.Target)
+						if prevID != "" && prevID != res.Target {
+							lastSessionID = prevID
+						}
+					}
+					if err := applySplitLayout(true); err != nil {
+						sopt = switcherOpts{
+							notice:       "Could not switch pane: " + err.Error(),
+							allowCancel:  true,
+							preferCreate: false,
+							exitOnEsc:    false,
+						}
+						continue
+					}
+					return false, nil
+				}
 				if err := attachSession(res.Target); err != nil {
 					sopt = switcherOpts{
 						notice:       "Could not attach: " + err.Error(),
@@ -538,6 +908,41 @@ func RunInteractive(opts Options) error {
 
 			case switcher.ActionCreate:
 				inSwitcher.Store(false)
+				if sopt.splitMode {
+					sess, err := createSession(res.Target, defaultCwd, nil)
+					if err != nil {
+						sopt.notice = "Could not create session: " + err.Error()
+						continue
+					}
+					if err := applyNewSplit(sess.ID); err != nil {
+						sopt.notice = "Could not split: " + err.Error()
+						continue
+					}
+					return false, nil
+				}
+				if split.isActive() {
+					sess, err := createSession(res.Target, defaultCwd, nil)
+					if err != nil {
+						sopt = switcherOpts{
+							notice:      "Could not create session: " + err.Error(),
+							allowCancel: true,
+						}
+						continue
+					}
+					prevID := split.focusedSessionID()
+					split.setFocusedSession(sess.ID)
+					if prevID != "" {
+						lastSessionID = prevID
+					}
+					if err := applySplitLayout(true); err != nil {
+						sopt = switcherOpts{
+							notice:      "Could not attach pane: " + err.Error(),
+							allowCancel: true,
+						}
+						continue
+					}
+					return false, nil
+				}
 				if err := createAndAttach(res.Target, defaultCwd, nil); err != nil {
 					sopt = switcherOpts{
 						notice:       "Could not create session: " + err.Error(),
@@ -551,8 +956,10 @@ func RunInteractive(opts Options) error {
 
 			case switcher.ActionDetach:
 				inSwitcher.Store(false)
+				inSplitMode.Store(false)
+				split.reset()
 				rc.WriteStdoutRaw([]byte("\x1b[?1049l"))
-				if hasSession {
+				if hasSession || wasSplit {
 					_ = rc.Detach("", "")
 					exitMessage = "mplex: detached"
 				}
@@ -562,6 +969,138 @@ func RunInteractive(opts Options) error {
 			inSwitcher.Store(false)
 			return false, nil
 		}
+	}
+
+	performSplit := func(dir layout.Direction, explicitTarget string, createNew bool) (exitClient bool, err error) {
+		if !hasSession && !split.isActive() {
+			return false, nil
+		}
+		curID := currentSession.ID
+		if split.isActive() {
+			curID = split.focusedSessionID()
+		}
+		if !split.canSplitFocused(curID, dir, getSize()) {
+			return false, nil
+		}
+
+		// Direct split with a newly created session (`mplex split --new`)
+		if createNew {
+			sess, err := createSession("", defaultNewCwd(), nil)
+			if err != nil {
+				return false, nil
+			}
+			if split.isActive() {
+				split.splitFocused(dir, sess.ID)
+			} else {
+				split.startFromSingle(currentSession, dir, sess.ID)
+			}
+			_ = applySplitLayout(true)
+			return false, nil
+		}
+
+		// Direct split with a named target or "-" (`mplex split api` / `mplex split -`)
+		if explicitTarget != "" {
+			sessions, err := rc.List()
+			if err != nil {
+				return false, nil
+			}
+			var targetID string
+			if explicitTarget == "-" {
+				vis := split.visibleSessionSet()
+				if vis == nil && curID != "" {
+					vis = map[string]bool{curID: true}
+				}
+				if lastSessionID != "" && !vis[lastSessionID] {
+					for _, s := range sessions {
+						if s.ID == lastSessionID {
+							targetID = s.ID
+							break
+						}
+					}
+				}
+				if targetID == "" {
+					for _, s := range sessions {
+						if !vis[s.ID] && !s.Attached {
+							targetID = s.ID
+							break
+						}
+					}
+				}
+			} else {
+				for _, s := range sessions {
+					if s.ID == explicitTarget || s.Name == explicitTarget {
+						targetID = s.ID
+						break
+					}
+				}
+			}
+			if targetID == "" {
+				return false, nil
+			}
+			if split.isActive() {
+				if pID, exists := split.tree.FindPaneBySession(targetID); exists {
+					if split.focusPane(pID) {
+						_ = applySplitLayout(false)
+					}
+					return false, nil
+				}
+				split.splitFocused(dir, targetID)
+			} else {
+				if targetID == curID {
+					return false, nil
+				}
+				split.startFromSingle(currentSession, dir, targetID)
+			}
+			_ = applySplitLayout(true)
+			return false, nil
+		}
+
+		// Default: open the session picker for the new split pane!
+		notice := "Split vertical — pick session or create new"
+		if dir == layout.SplitHorizontal {
+			notice = "Split horizontal — pick session or create new"
+		}
+		return runSwitcher(switcherOpts{
+			notice:      notice,
+			allowCancel: true,
+			splitMode:   true,
+			splitDir:    dir,
+		})
+	}
+
+	handleSplitPaneLost := func(sessionID, notice string) (exitClient bool, err error) {
+		found, rem, surv := split.removeSession(sessionID)
+		if !found {
+			return false, nil
+		}
+		if rem >= 2 {
+			_ = applySplitLayout(true)
+			return false, nil
+		}
+		if rem == 1 && surv != "" {
+			// Collapse back into native full-screen passthrough on the surviving session!
+			split.reset()
+			inSplitMode.Store(false)
+			drainBytes(splitInputCh)
+			drainWinSizes(splitResizeCh)
+			_, _ = rc.SetLayout(protocol.LayoutReq{OuterSize: getSize()})
+			if err := attachSession(surv); err == nil {
+				return false, nil
+			}
+		}
+		split.reset()
+		inSplitMode.Store(false)
+		hasSession = false
+		currentSession = protocol.SessionInfo{}
+		if opts.WindowTitle {
+			rc.WriteStdoutRaw([]byte("\x1b]0;\x07"))
+		}
+		return runSwitcher(switcherOpts{
+			notice:       notice,
+			allowCancel:  false,
+			preferCreate: true,
+			exitOnEsc:    true,
+		})
 	}
 
 	// --- Initial startup behavior ---
@@ -662,6 +1201,13 @@ func RunInteractive(opts Options) error {
 				}
 				return nil
 			}
+			if split.isActive() {
+				exitClient, err := handleSplitPaneLost(ev.SessionID, stolenNotice(ev, ev.SessionName))
+				if err != nil || exitClient {
+					return err
+				}
+				continue
+			}
 			// Ignore stale detach events for a session we already switched away from.
 			if hasSession && ev.SessionID != "" && ev.SessionID != currentSession.ID {
 				continue
@@ -686,6 +1232,116 @@ func RunInteractive(opts Options) error {
 				return err
 			}
 
+		case chunk := <-splitInputCh:
+			if split.isActive() {
+				dirty, focusChanged := split.handleInput(rc, getSize(), chunk)
+				if dirty {
+					_ = applySplitLayout(false)
+				} else if focusChanged {
+					syncSplitWindowTitle()
+				}
+			}
+
+		case <-splitResizeCh:
+			if split.isActive() {
+				_ = applySplitLayout(true)
+			}
+
+		case ev := <-rc.PaneStatesCh:
+			if split.isActive() {
+				split.updatePaneStates(ev)
+			}
+
+		case act := <-hotkeyActionCh:
+			switch act {
+			case HotkeyLastSession:
+				_ = switchToLastSession()
+			case HotkeySplitVertical:
+				exitClient, err := performSplit(layout.SplitVertical, "", false)
+				if err != nil || exitClient {
+					return err
+				}
+			case HotkeySplitHorizontal:
+				exitClient, err := performSplit(layout.SplitHorizontal, "", false)
+				if err != nil || exitClient {
+					return err
+				}
+			case HotkeyUnsplit:
+				_ = unsplitToFocused()
+			case HotkeyFocusLeft:
+				if split.focusDirection(layout.FocusLeft, getSize()) {
+					_ = applySplitLayout(false)
+				}
+			case HotkeyFocusRight:
+				if split.focusDirection(layout.FocusRight, getSize()) {
+					_ = applySplitLayout(false)
+				}
+			case HotkeyFocusUp:
+				if split.focusDirection(layout.FocusUp, getSize()) {
+					_ = applySplitLayout(false)
+				}
+			case HotkeyFocusDown:
+				if split.focusDirection(layout.FocusDown, getSize()) {
+					_ = applySplitLayout(false)
+				}
+			case HotkeyResizeLeft:
+				if split.resizeDirection(layout.FocusLeft) {
+					_ = applySplitLayout(false)
+				}
+			case HotkeyResizeRight:
+				if split.resizeDirection(layout.FocusRight) {
+					_ = applySplitLayout(false)
+				}
+			case HotkeyResizeUp:
+				if split.resizeDirection(layout.FocusUp) {
+					_ = applySplitLayout(false)
+				}
+			case HotkeyResizeDown:
+				if split.resizeDirection(layout.FocusDown) {
+					_ = applySplitLayout(false)
+				}
+			}
+
+		case ev := <-rc.ClientActionCh:
+			switch ev.Action {
+			case "last":
+				_ = switchToLastSession()
+			case "split-v":
+				exitClient, err := performSplit(layout.SplitVertical, ev.Target, ev.CreateNew)
+				if err != nil || exitClient {
+					return err
+				}
+			case "split-h":
+				exitClient, err := performSplit(layout.SplitHorizontal, ev.Target, ev.CreateNew)
+				if err != nil || exitClient {
+					return err
+				}
+			case "unsplit":
+				_ = unsplitToFocused()
+			case "focus":
+				var dir layout.FocusDir
+				ok := true
+				switch strings.ToLower(strings.TrimSpace(ev.Target)) {
+				case "left", "l":
+					dir = layout.FocusLeft
+				case "right", "r":
+					dir = layout.FocusRight
+				case "up", "u":
+					dir = layout.FocusUp
+				case "down", "d":
+					dir = layout.FocusDown
+				case "next", "n", "":
+					dir = layout.FocusNext
+				case "prev", "p":
+					dir = layout.FocusPrev
+				default:
+					ok = false
+				}
+				if ok && split.focusDirection(dir, getSize()) {
+					_ = applySplitLayout(false)
+				}
+			}
+
 		case matched := <-triggerOpenCh:
 			exitClient, err := runSwitcher(switcherOpts{allowCancel: true, openedWith: matched})
 			if err != nil || exitClient {
@@ -699,20 +1355,45 @@ func RunInteractive(opts Options) error {
 			}
 
 		case ev := <-rc.SwitchSessionCh:
-			if ev.Target != "" && (!hasSession || ev.Target != currentSession.ID) {
-				if err := attachSession(ev.Target); err != nil && !hasSession {
-					exitClient, swErr := runSwitcher(switcherOpts{
-						notice:       "Could not switch session: " + err.Error(),
-						preferCreate: true,
-						exitOnEsc:    true,
-					})
-					if swErr != nil || exitClient {
-						return swErr
+			if ev.Target != "" {
+				if split.isActive() {
+					if pID, inSplit := split.tree.FindPaneBySession(ev.Target); inSplit {
+						if split.focusPane(pID) {
+							_ = applySplitLayout(false)
+						}
+					} else {
+						prevID := split.focusedSessionID()
+						split.setFocusedSession(ev.Target)
+						if prevID != "" && prevID != ev.Target {
+							lastSessionID = prevID
+						}
+						_ = applySplitLayout(true)
+					}
+					continue
+				}
+				if !hasSession || ev.Target != currentSession.ID {
+					if err := attachSession(ev.Target); err != nil && !hasSession {
+						exitClient, swErr := runSwitcher(switcherOpts{
+							notice:       "Could not switch session: " + err.Error(),
+							preferCreate: true,
+							exitOnEsc:    true,
+						})
+						if swErr != nil || exitClient {
+							return swErr
+						}
 					}
 				}
 			}
 
 		case ev := <-rc.SessionExitedCh:
+			if split.isActive() {
+				notice := fmt.Sprintf("Session %q exited (code %d)", ev.SessionName, ev.ExitCode)
+				exitClient, err := handleSplitPaneLost(ev.SessionID, notice)
+				if err != nil || exitClient {
+					return err
+				}
+				continue
+			}
 			// Ignore exit events for sessions we already switched away from or killed.
 			if !hasSession || ev.SessionID != currentSession.ID {
 				continue
@@ -778,6 +1459,16 @@ func drainWinSizes(ch <-chan protocol.WinSize) {
 }
 
 func drainStrings(ch <-chan string) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func drainBytes(ch <-chan []byte) {
 	for {
 		select {
 		case <-ch:

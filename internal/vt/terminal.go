@@ -91,6 +91,8 @@ type Terminal struct {
 
 	// Optional callback for replying to queries when detached (nil when client is attached)
 	OnQueryReply QueryResponder
+	// Optional callback for forwarding OSC 52 clipboard writes in composited split mode
+	OnClipboard func(seq []byte)
 }
 
 // New creates a new shadow terminal of the given dimensions and scrollback capacity.
@@ -1579,6 +1581,13 @@ func (t *Terminal) oscDispatch(data []byte) {
 				val = "rgb:0000/0000/0000"
 			}
 			t.reply("\x1b]11;" + val + "\x1b\\")
+		}
+	case 52: // Clipboard write (OSC 52 ; selection ; base64 ST) — never forward '?' read queries.
+		if semi := strings.IndexByte(rest, ';'); semi >= 0 {
+			payload := rest[semi+1:]
+			if payload != "?" && t.OnClipboard != nil {
+				t.OnClipboard([]byte("\x1b]52;" + rest + "\x1b\\"))
+			}
 		}
 	case 1337: // iTerm2 proprietary sequences (File=, MultipartFile=, FilePart=, FileEnd, ReportCellSize)
 		t.handleOSC1337(rest)

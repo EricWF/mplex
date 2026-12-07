@@ -11,26 +11,42 @@ import (
 
 // Built-in default configuration values.
 const (
-	DefaultKey         = `ctrl-\`
-	DefaultSocket      = ""
-	DefaultScrollback  = 10000
-	DefaultReplayLines = 10000
-	DefaultAutoUpdate  = true
-	DefaultWindowTitle = true
-	DefaultNaming      = "cwd"
+	DefaultKey           = `ctrl-\`
+	DefaultLastKey       = `ctrl-^`
+	DefaultSplitVKey     = `alt-|`
+	DefaultSplitHKey     = `alt--`
+	DefaultUnsplitKey    = `alt-z`
+	DefaultFocusLeftKey  = `alt-left`
+	DefaultFocusRightKey = `alt-right`
+	DefaultFocusUpKey    = `alt-up`
+	DefaultFocusDownKey  = `alt-down`
+	DefaultSocket        = ""
+	DefaultScrollback    = 10000
+	DefaultReplayLines   = 10000
+	DefaultAutoUpdate    = true
+	DefaultWindowTitle   = true
+	DefaultNaming        = "cwd"
 )
 
 // Config holds user-configured defaults loaded from config.toml.
 // Zero values / nil pointers represent unset fields unless tracked in Set.
 type Config struct {
-	Key         string          `json:"key"`
-	Socket      string          `json:"socket"`
-	Scrollback  int             `json:"scrollback"`
-	ReplayLines int             `json:"replay_lines"`
-	AutoUpdate  *bool           `json:"auto_update"`
-	WindowTitle *bool           `json:"window_title"`
-	Naming      string          `json:"naming"`
-	Set         map[string]bool `json:"-"`
+	Key           string          `json:"key"`
+	LastKey       string          `json:"last_key"`
+	SplitVKey     string          `json:"split_v_key"`
+	SplitHKey     string          `json:"split_h_key"`
+	UnsplitKey    string          `json:"unsplit_key"`
+	FocusLeftKey  string          `json:"focus_left_key"`
+	FocusRightKey string          `json:"focus_right_key"`
+	FocusUpKey    string          `json:"focus_up_key"`
+	FocusDownKey  string          `json:"focus_down_key"`
+	Socket        string          `json:"socket"`
+	Scrollback    int             `json:"scrollback"`
+	ReplayLines   int             `json:"replay_lines"`
+	AutoUpdate    *bool           `json:"auto_update"`
+	WindowTitle   *bool           `json:"window_title"`
+	Naming        string          `json:"naming"`
+	Set           map[string]bool `json:"-"`
 }
 
 // BoolPtr returns a pointer to v.
@@ -46,21 +62,37 @@ func (c Config) IsSet(key string) bool {
 // Default returns a Config populated with all built-in defaults.
 func Default() Config {
 	return Config{
-		Key:         DefaultKey,
-		Socket:      DefaultSocket,
-		Scrollback:  DefaultScrollback,
-		ReplayLines: DefaultReplayLines,
-		AutoUpdate:  BoolPtr(DefaultAutoUpdate),
-		WindowTitle: BoolPtr(DefaultWindowTitle),
-		Naming:      DefaultNaming,
+		Key:           DefaultKey,
+		LastKey:       DefaultLastKey,
+		SplitVKey:     DefaultSplitVKey,
+		SplitHKey:     DefaultSplitHKey,
+		UnsplitKey:    DefaultUnsplitKey,
+		FocusLeftKey:  DefaultFocusLeftKey,
+		FocusRightKey: DefaultFocusRightKey,
+		FocusUpKey:    DefaultFocusUpKey,
+		FocusDownKey:  DefaultFocusDownKey,
+		Socket:        DefaultSocket,
+		Scrollback:    DefaultScrollback,
+		ReplayLines:   DefaultReplayLines,
+		AutoUpdate:    BoolPtr(DefaultAutoUpdate),
+		WindowTitle:   BoolPtr(DefaultWindowTitle),
+		Naming:        DefaultNaming,
 		Set: map[string]bool{
-			"key":          true,
-			"socket":       true,
-			"scrollback":   true,
-			"replay_lines": true,
-			"auto_update":  true,
-			"window_title": true,
-			"naming":       true,
+			"key":             true,
+			"last_key":        true,
+			"split_v_key":     true,
+			"split_h_key":     true,
+			"unsplit_key":     true,
+			"focus_left_key":  true,
+			"focus_right_key": true,
+			"focus_up_key":    true,
+			"focus_down_key":  true,
+			"socket":          true,
+			"scrollback":      true,
+			"replay_lines":    true,
+			"auto_update":     true,
+			"window_title":    true,
+			"naming":          true,
 		},
 	}
 }
@@ -151,6 +183,70 @@ func Parse(data []byte) (Config, error) {
 			cfg.Key = v
 			cfg.Set["key"] = true
 
+		case "last_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.LastKey = v
+			cfg.Set["last_key"] = true
+
+		case "split_v_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.SplitVKey = v
+			cfg.Set["split_v_key"] = true
+
+		case "split_h_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.SplitHKey = v
+			cfg.Set["split_h_key"] = true
+
+		case "unsplit_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.UnsplitKey = v
+			cfg.Set["unsplit_key"] = true
+
+		case "focus_left_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.FocusLeftKey = v
+			cfg.Set["focus_left_key"] = true
+
+		case "focus_right_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.FocusRightKey = v
+			cfg.Set["focus_right_key"] = true
+
+		case "focus_up_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.FocusUpKey = v
+			cfg.Set["focus_up_key"] = true
+
+		case "focus_down_key":
+			v, err := parseStringValue(valStr)
+			if err != nil {
+				return Config{}, fmt.Errorf("line %d: key %q: %w", lineNum, key, err)
+			}
+			cfg.FocusDownKey = v
+			cfg.Set["focus_down_key"] = true
+
 		case "socket":
 			v, err := parseStringValue(valStr)
 			if err != nil {
@@ -213,6 +309,30 @@ func Format(cfg Config) string {
 	if cfg.Key != "" || cfg.IsSet("key") {
 		fmt.Fprintf(&b, "key = %s\n", quoteTOMLString(cfg.Key))
 	}
+	if cfg.LastKey != "" || cfg.IsSet("last_key") {
+		fmt.Fprintf(&b, "last_key = %s\n", quoteTOMLString(cfg.LastKey))
+	}
+	if cfg.SplitVKey != "" || cfg.IsSet("split_v_key") {
+		fmt.Fprintf(&b, "split_v_key = %s\n", quoteTOMLString(cfg.SplitVKey))
+	}
+	if cfg.SplitHKey != "" || cfg.IsSet("split_h_key") {
+		fmt.Fprintf(&b, "split_h_key = %s\n", quoteTOMLString(cfg.SplitHKey))
+	}
+	if cfg.UnsplitKey != "" || cfg.IsSet("unsplit_key") {
+		fmt.Fprintf(&b, "unsplit_key = %s\n", quoteTOMLString(cfg.UnsplitKey))
+	}
+	if cfg.FocusLeftKey != "" || cfg.IsSet("focus_left_key") {
+		fmt.Fprintf(&b, "focus_left_key = %s\n", quoteTOMLString(cfg.FocusLeftKey))
+	}
+	if cfg.FocusRightKey != "" || cfg.IsSet("focus_right_key") {
+		fmt.Fprintf(&b, "focus_right_key = %s\n", quoteTOMLString(cfg.FocusRightKey))
+	}
+	if cfg.FocusUpKey != "" || cfg.IsSet("focus_up_key") {
+		fmt.Fprintf(&b, "focus_up_key = %s\n", quoteTOMLString(cfg.FocusUpKey))
+	}
+	if cfg.FocusDownKey != "" || cfg.IsSet("focus_down_key") {
+		fmt.Fprintf(&b, "focus_down_key = %s\n", quoteTOMLString(cfg.FocusDownKey))
+	}
 	if cfg.Socket != "" || cfg.IsSet("socket") {
 		fmt.Fprintf(&b, "socket = %s\n", quoteTOMLString(cfg.Socket))
 	}
@@ -245,8 +365,22 @@ func StarterTOML() string {
 # Precedence: CLI flags > MPLEX_* environment variables > this file > built-in defaults.
 
 # Switcher trigger key (e.g. "ctrl-\\", "ctrl-space", "ctrl-]", "alt-s", "none").
-# Use "none" with a terminal hotkey bound to "mplex switch" for zero-byte interception.
+# Use "none" with terminal hotkeys bound to "mplex switch/last/split/unsplit" for zero-byte interception.
 key = "ctrl-\\"
+
+# Jump back and forth between the current and previous session (e.g. "ctrl-^", "alt-tab", "none").
+last_key = "ctrl-^"
+
+# Split/unsplit hotkeys (split opens the session picker; unsplit keeps other sessions alive in background).
+split_v_key = "alt-|"
+split_h_key = "alt--"
+unsplit_key = "alt-z"
+
+# Pane focus navigation hotkeys (only intercepted while split; pass straight through when unsplit).
+focus_left_key = "alt-left"
+focus_right_key = "alt-right"
+focus_up_key = "alt-up"
+focus_down_key = "alt-down"
 
 # Daemon Unix socket path. Leave empty to use $XDG_RUNTIME_DIR/mplex/mplex.sock
 # or /tmp/mplex-<uid>/mplex.sock.

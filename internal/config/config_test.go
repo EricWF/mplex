@@ -221,6 +221,12 @@ func TestStarterTOMLParsesCleanlyAndMatchesDefaults(t *testing.T) {
 	if cfg.Naming != def.Naming {
 		t.Errorf("Naming = %q, want %q", cfg.Naming, def.Naming)
 	}
+	if cfg.LastKey != def.LastKey || cfg.SplitVKey != def.SplitVKey || cfg.SplitHKey != def.SplitHKey ||
+		cfg.UnsplitKey != def.UnsplitKey || cfg.FocusLeftKey != def.FocusLeftKey ||
+		cfg.FocusRightKey != def.FocusRightKey || cfg.FocusUpKey != def.FocusUpKey ||
+		cfg.FocusDownKey != def.FocusDownKey {
+		t.Errorf("starter hotkey defaults mismatch:\n got: %+v\nwant: %+v", cfg, def)
+	}
 }
 
 func TestWriteStarterNoOverwriteAndForce(t *testing.T) {
