@@ -36,8 +36,10 @@ type outerTermProfile struct {
 // Daemon manages all persistent sessions and client Unix socket connections.
 type Daemon struct {
 	socketPath      string
+	listenerMu      sync.Mutex
 	listener        net.Listener
 	AutoExitOnEmpty bool
+	Version         string
 
 	mu          sync.RWMutex
 	sessions    map[string]*Session
@@ -47,7 +49,11 @@ type Daemon struct {
 	nextSessNum uint64
 	nextCliNum  uint64
 
-	closed atomic.Bool
+	closed          atomic.Bool
+	closedCh        chan struct{}
+	upgrading       atomic.Bool
+	freezing        atomic.Bool
+	upgradeResumeCh chan net.Listener
 }
 
 // DefaultSocketPath returns $MPLEX_SOCKET or $XDG_RUNTIME_DIR/mplex/mplex.sock
@@ -72,7 +78,22 @@ func New(socketPath string) *Daemon {
 		outer: outerTermProfile{
 			caps: vt.DefaultGraphicsCaps(),
 		},
+		closedCh:        make(chan struct{}),
+		upgradeResumeCh: make(chan net.Listener, 1),
 	}
+}
+
+func (d *Daemon) setListener(ln net.Listener) {
+	d.listenerMu.Lock()
+	d.listener = ln
+	d.listenerMu.Unlock()
+}
+
+func (d *Daemon) getListener() net.Listener {
+	d.listenerMu.Lock()
+	ln := d.listener
+	d.listenerMu.Unlock()
+	return ln
 }
 
 func (d *Daemon) snapshotOuterProfile() outerTermProfile {
@@ -173,13 +194,31 @@ func (d *Daemon) Start() error {
 		return fmt.Errorf("listen unix %s: %w", d.socketPath, err)
 	}
 	_ = os.Chmod(d.socketPath, 0o600)
-	d.listener = ln
+	d.setListener(ln)
+	return d.acceptLoop(ln)
+}
 
+func (d *Daemon) acceptLoop(ln net.Listener) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if d.closed.Load() {
 				return nil
+			}
+			if d.upgrading.Load() {
+				// Listener was intentionally closed while preparing syscall.Exec.
+				// Park here until either execve replaces the process, a failed
+				// upgrade sends a restored listener, or Close() shuts us down.
+				select {
+				case restored := <-d.upgradeResumeCh:
+					if restored != nil {
+						ln = restored
+						continue
+					}
+					return nil
+				case <-d.closedCh:
+					return nil
+				}
 			}
 			continue
 		}
@@ -192,8 +231,9 @@ func (d *Daemon) Close() error {
 	if !d.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	if d.listener != nil {
-		_ = d.listener.Close()
+	close(d.closedCh)
+	if ln := d.getListener(); ln != nil {
+		_ = ln.Close()
 	}
 
 	d.mu.Lock()
@@ -220,7 +260,7 @@ func (d *Daemon) Close() error {
 func (d *Daemon) removeSession(id string) {
 	d.mu.Lock()
 	delete(d.sessions, id)
-	shouldCheck := d.AutoExitOnEmpty && d.hadSession && len(d.sessions) == 0 && len(d.clients) == 0
+	shouldCheck := d.AutoExitOnEmpty && d.hadSession && len(d.sessions) == 0 && len(d.clients) == 0 && !d.upgrading.Load()
 	d.mu.Unlock()
 	if shouldCheck {
 		d.scheduleEmptyExit()
@@ -229,6 +269,9 @@ func (d *Daemon) removeSession(id string) {
 
 func (d *Daemon) scheduleEmptyExit() {
 	time.AfterFunc(300*time.Millisecond, func() {
+		if d.upgrading.Load() {
+			return
+		}
 		d.mu.RLock()
 		empty := d.AutoExitOnEmpty && d.hadSession && len(d.sessions) == 0 && len(d.clients) == 0
 		d.mu.RUnlock()
@@ -393,7 +436,7 @@ func (d *Daemon) handleConn(conn net.Conn) {
 		}
 		d.mu.Lock()
 		delete(d.clients, c.id)
-		shouldCheck := d.AutoExitOnEmpty && d.hadSession && len(d.sessions) == 0 && len(d.clients) == 0
+		shouldCheck := d.AutoExitOnEmpty && d.hadSession && len(d.sessions) == 0 && len(d.clients) == 0 && !d.upgrading.Load()
 		d.mu.Unlock()
 		c.close()
 		if shouldCheck {
@@ -445,7 +488,11 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 		}
 		c.setHello(req)
 		d.observeClientHello(req)
-		c.enqueueJSON(protocol.MsgHelloResp, protocol.HelloResp{ClientID: c.id})
+		c.enqueueJSON(protocol.MsgHelloResp, protocol.HelloResp{
+			ClientID:            c.id,
+			DaemonVersion:       d.Version,
+			SupportsLiveUpgrade: true,
+		})
 
 	case protocol.MsgListReq:
 		c.enqueueJSON(protocol.MsgListResp, protocol.ListResp{
@@ -453,6 +500,10 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 		})
 
 	case protocol.MsgCreateReq:
+		if d.freezing.Load() {
+			c.enqueueJSON(protocol.MsgCreateResp, protocol.CreateResp{Error: "daemon is reloading"})
+			return
+		}
 		var req protocol.CreateReq
 		if err := protocol.DecodeJSON(frame.Payload, &req); err != nil {
 			c.enqueueJSON(protocol.MsgCreateResp, protocol.CreateResp{Error: err.Error()})
@@ -801,6 +852,14 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			EndCol:   req.Selection.EndCol,
 		})
 		c.enqueueJSON(protocol.MsgPaneCopyResp, protocol.PaneCopyResp{Text: text})
+
+	case protocol.MsgUpgradeDaemonReq:
+		var req protocol.UpgradeDaemonReq
+		if err := protocol.DecodeJSON(frame.Payload, &req); err != nil {
+			c.enqueueJSON(protocol.MsgUpgradeDaemonResp, protocol.UpgradeDaemonResp{Error: err.Error()})
+			return
+		}
+		d.handleUpgradeDaemonReq(c, req)
 	}
 }
 
@@ -864,6 +923,7 @@ type ClientConn struct {
 	writeCond  *sync.Cond
 	writeQueue []protocol.Frame
 	queueBytes int
+	writing    bool
 	closed     bool
 }
 
@@ -1051,14 +1111,47 @@ func (c *ClientConn) writeLoop() {
 		batch := c.writeQueue
 		c.writeQueue = nil
 		c.queueBytes = 0
+		c.writing = true
 		c.writeMu.Unlock()
 
 		for _, f := range batch {
 			if err := protocol.WriteFrame(c.conn, f.Type, f.Payload); err != nil {
+				c.writeMu.Lock()
+				c.writing = false
+				c.writeCond.Broadcast()
+				c.writeMu.Unlock()
 				c.close()
 				return
 			}
 		}
+
+		c.writeMu.Lock()
+		c.writing = false
+		if len(c.writeQueue) == 0 {
+			c.writeCond.Broadcast()
+		}
+		c.writeMu.Unlock()
+	}
+}
+
+// waitFlushed blocks until all queued frames have been written to the socket,
+// the connection closes, or timeout elapses.
+func (c *ClientConn) waitFlushed(timeout time.Duration) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed || (len(c.writeQueue) == 0 && !c.writing) {
+		return
+	}
+	timedOut := false
+	timer := time.AfterFunc(timeout, func() {
+		c.writeMu.Lock()
+		timedOut = true
+		c.writeCond.Broadcast()
+		c.writeMu.Unlock()
+	})
+	defer timer.Stop()
+	for !timedOut && !c.closed && (len(c.writeQueue) > 0 || c.writing) {
+		c.writeCond.Wait()
 	}
 }
 

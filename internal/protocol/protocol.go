@@ -60,6 +60,9 @@ const (
 	MsgPaneStates          byte = 47
 	MsgPaneCopyReq         byte = 48
 	MsgPaneCopyResp        byte = 49
+	MsgDaemonReloading     byte = 50
+	MsgUpgradeDaemonReq    byte = 51
+	MsgUpgradeDaemonResp   byte = 52
 )
 
 // MaxFrameSize guards against malformed frames (64 MiB allows huge scrollback replays).
@@ -227,8 +230,10 @@ type HelloReq struct {
 }
 
 type HelloResp struct {
-	ClientID string `json:"client_id"`
-	Error    string `json:"error,omitempty"`
+	ClientID            string `json:"client_id"`
+	DaemonVersion       string `json:"daemon_version,omitempty"`
+	SupportsLiveUpgrade bool   `json:"supports_live_upgrade,omitempty"`
+	Error               string `json:"error,omitempty"`
 }
 
 type ListReq struct{}
@@ -494,4 +499,25 @@ type PaneCopyReq struct {
 type PaneCopyResp struct {
 	Text  string `json:"text"`
 	Error string `json:"error,omitempty"`
+}
+
+// DaemonReloadingEvent notifies connected clients right before the daemon execs
+// into an upgraded binary so they can transparently reconnect without exiting.
+type DaemonReloadingEvent struct {
+	FromVersion string `json:"from_version,omitempty"`
+	TargetPath  string `json:"target_path,omitempty"`
+}
+
+// UpgradeDaemonReq asks the running daemon to live-exec into BinaryPath
+// (or its own executable path on disk if empty) while preserving all sessions.
+type UpgradeDaemonReq struct {
+	BinaryPath string `json:"binary_path,omitempty"`
+}
+
+type UpgradeDaemonResp struct {
+	Upgrading   bool   `json:"upgrading"`
+	FromVersion string `json:"from_version,omitempty"`
+	BinaryPath  string `json:"binary_path,omitempty"`
+	Sessions    int    `json:"sessions"`
+	Error       string `json:"error,omitempty"`
 }

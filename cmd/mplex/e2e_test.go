@@ -231,14 +231,14 @@ func TestFullInteractiveCLIInRealPTY(t *testing.T) {
 		return !inAlt && title == "[demo]" && strings.Contains(screenText(), "MAIN_DONE") && strings.Contains(scrollbackText(), "MAIN_SCROLL_1")
 	})
 
-	// 5. Open switcher and press Ctrl+Q to detach cleanly!
+	// 5. Open switcher and press Ctrl+D to detach cleanly!
 	_, _ = ptmx.Write([]byte{0x1c})
 	waitCond("switcher open before detach", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return outer.InAltScreen
 	})
-	_, _ = ptmx.Write([]byte{0x11}) // Ctrl+Q
+	_, _ = ptmx.Write([]byte{0x04}) // Ctrl+D
 
 	doneCh := make(chan error, 1)
 	go func() { doneCh <- cmd.Wait() }()
@@ -248,7 +248,7 @@ func TestFullInteractiveCLIInRealPTY(t *testing.T) {
 			t.Fatalf("mplex exited with error after detach: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatalf("mplex did not exit cleanly after Ctrl+Q detach")
+		t.Fatalf("mplex did not exit cleanly after Ctrl+D detach")
 	}
 
 	// Wait for all final output bytes (including ResetOuterModes + title reset) to drain from the PTY!
@@ -1925,7 +1925,7 @@ func TestStolenSessionDropsOldClientIntoMenu(t *testing.T) {
 				return inAltOf(f2) && strings.Contains(txt, `Session "fishfoo" attached by another client`)
 			})
 
-			// Pressing Esc in f2's menu exits cleanly; Ctrl+\ -> Ctrl+Q in f1 detaches cleanly.
+			// Pressing Esc in f2's menu exits cleanly; Ctrl+\ -> Ctrl+D in f1 detaches cleanly.
 			_, _ = f2.ptmx.Write([]byte{0x1b})
 			select {
 			case err := <-f2.doneCh:
@@ -1940,14 +1940,14 @@ func TestStolenSessionDropsOldClientIntoMenu(t *testing.T) {
 			waitCond(f1, "fish win1 switcher open for detach", func() bool {
 				return inAltOf(f1)
 			})
-			_, _ = f1.ptmx.Write([]byte{0x11}) // Ctrl+Q
+			_, _ = f1.ptmx.Write([]byte{0x04}) // Ctrl+D
 			select {
 			case err := <-f1.doneCh:
 				if err != nil {
-					t.Fatalf("fish win1 exited with error on Ctrl+Q: %v", err)
+					t.Fatalf("fish win1 exited with error on Ctrl+D: %v", err)
 				}
 			case <-time.After(3 * time.Second):
-				t.Fatalf("fish win1 did not exit cleanly on Ctrl+Q")
+				t.Fatalf("fish win1 did not exit cleanly on Ctrl+D")
 			}
 		})
 	}
@@ -2371,10 +2371,10 @@ func TestE2ELastSessionFlipAndSplitUnsplit(t *testing.T) {
 		return !inAlt() && strings.Contains(screenText(), "SPLIT_RIGHT_OK")
 	})
 
-	// Clean detach via Ctrl+\ -> Ctrl+Q.
+	// Clean detach via Ctrl+\ -> Ctrl+D.
 	_, _ = ptmx.Write([]byte{0x1c})
 	waitCond("switcher opened for detach", func() bool { return inAlt() })
-	_, _ = ptmx.Write([]byte{0x11})
+	_, _ = ptmx.Write([]byte{0x04})
 	doneCh := make(chan error, 1)
 	go func() { doneCh <- cmd.Wait() }()
 	select {
@@ -2383,6 +2383,470 @@ func TestE2ELastSessionFlipAndSplitUnsplit(t *testing.T) {
 			t.Fatalf("mplex exited with error on detach: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatalf("mplex did not exit cleanly after Ctrl+Q")
+		t.Fatalf("mplex did not exit cleanly after Ctrl+D")
+	}
+}
+
+func TestE2EDeleteModeBatchKill(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "mplex")
+	sock := shortTempSock(t)
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	defer func() {
+		_ = exec.Command(bin, "--socket", sock, "kill", "--all").Run()
+	}()
+
+	cleanEnv := append(os.Environ(),
+		"MPLEX_CONFIG="+filepath.Join(tmp, "no-config.toml"),
+		"MPLEX_NO_UPDATE_CHECK=1",
+		"SHELL=/bin/sh",
+		"TERM=xterm-256color",
+	)
+
+	for _, name := range []string{"keep", "trash-1", "trash-2"} {
+		c := exec.Command(bin, "--socket", sock, "new", name, "-d", "--", "/bin/sh")
+		c.Env = cleanEnv
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("create %s: %v\n%s", name, err, out)
+		}
+	}
+
+	cmd := exec.Command(bin, "--socket", sock, "attach", "keep")
+	cmd.Env = cleanEnv
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 100})
+	if err != nil {
+		t.Fatalf("pty.StartWithSize: %v", err)
+	}
+	defer func() {
+		_ = ptmx.Close()
+		_ = cmd.Process.Kill()
+	}()
+
+	var mu sync.Mutex
+	outer := vt.New(24, 100, 1000)
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			n, err := ptmx.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				outer.Write(buf[:n])
+				mu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	screenText := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(outer.Capture(vt.CaptureOptions{JoinWrapped: false}), "\n")
+	}
+	inAlt := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return outer.InAltScreen
+	}
+	waitCond := func(desc string, cond func() bool) {
+		t.Helper()
+		dl := time.Now().Add(4 * time.Second)
+		for time.Now().Before(dl) {
+			if cond() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s:\n%s", desc, screenText())
+	}
+
+	waitSessionAttached(t, bin, sock, "keep")
+
+	// Open switcher, filter to "trash", enter delete mode (Ctrl+X), mark all ('a'), confirm (Enter -> y)!
+	_, _ = ptmx.Write([]byte{0x1c})
+	waitCond("switcher opened", func() bool {
+		return inAlt() && strings.Contains(screenText(), "Ctrl+D:detach")
+	})
+
+	_, _ = ptmx.Write([]byte("trash"))
+	waitCond("filtered to trash sessions", func() bool {
+		txt := screenText()
+		return strings.Contains(txt, "trash-1") && strings.Contains(txt, "trash-2")
+	})
+
+	_, _ = ptmx.Write([]byte{0x18}) // Ctrl+X -> enter delete mode (pre-marks 1st match)
+	waitCond("entered delete mode", func() bool {
+		return strings.Contains(screenText(), "delete mode (trash) · 1 marked")
+	})
+
+	_, _ = ptmx.Write([]byte("a")) // mark all visible (both trash-1 & trash-2)
+	waitCond("all filtered sessions marked", func() bool {
+		return strings.Contains(screenText(), "delete mode (trash) · 2 marked")
+	})
+
+	_, _ = ptmx.Write([]byte{'\r'}) // confirm prompt
+	waitCond("batch confirm prompt shown", func() bool {
+		return strings.Contains(screenText(), "Kill 2 sessions")
+	})
+
+	_, _ = ptmx.Write([]byte("y")) // execute batch delete!
+	waitCond("batch delete completed", func() bool {
+		return strings.Contains(screenText(), "Killed 2 sessions")
+	})
+
+	// Verify only "keep" survives in the daemon!
+	listOut, err := exec.Command(bin, "--socket", sock, "list", "--json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("mplex list --json: %v\n%s", err, listOut)
+	}
+	if !strings.Contains(string(listOut), `"keep"`) || strings.Contains(string(listOut), `"trash-1"`) || strings.Contains(string(listOut), `"trash-2"`) {
+		t.Fatalf("unexpected remaining sessions after batch delete:\n%s", listOut)
+	}
+
+	// Clear query and detach cleanly with Ctrl+D!
+	_, _ = ptmx.Write([]byte{0x04})
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- cmd.Wait() }()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("mplex exited with error after Ctrl+D: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("mplex did not exit cleanly after Ctrl+D")
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestE2ELiveDaemonUpgrade(t *testing.T) {
+	tmp := t.TempDir()
+	binOld := filepath.Join(tmp, "mplex-old")
+	binNew := filepath.Join(tmp, "mplex-new")
+	sock := shortTempSock(t)
+
+	// Build two binaries with distinct versions to verify live in-place execve upgrade.
+	for _, spec := range []struct {
+		path string
+		ver  string
+	}{
+		{binOld, "v0.6.0-old"},
+		{binNew, "v0.6.0-new"},
+	} {
+		build := exec.Command("go", "build", "-ldflags", "-X main.version="+spec.ver, "-o", spec.path, ".")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("go build %s failed: %v\n%s", spec.ver, err, out)
+		}
+	}
+
+	cleanEnv := append(os.Environ(),
+		"MPLEX_CONFIG="+filepath.Join(tmp, "no-config.toml"),
+		"MPLEX_NO_UPDATE_CHECK=1",
+		"MPLEX_SESSION=",
+		"MPLEX_SESSION_ID=",
+		"MPLEX_SOCKET=",
+		"SHELL=/bin/sh",
+		"TERM=xterm-256color",
+	)
+
+	// Start daemon directly so we can assert the PID is preserved across syscall.Exec.
+	daemonCmd := exec.Command(binOld, "daemon", "--socket", sock)
+	daemonCmd.Env = cleanEnv
+	if err := daemonCmd.Start(); err != nil {
+		t.Fatalf("start old daemon: %v", err)
+	}
+	daemonPID := daemonCmd.Process.Pid
+	defer func() {
+		_ = exec.Command(binNew, "--socket", sock, "kill", "--all").Run()
+		_ = daemonCmd.Process.Kill()
+		_ = daemonCmd.Wait()
+	}()
+
+	// Wait for daemon socket to accept Hello.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		if rc, err := client.Dial(sock, nil); err == nil {
+			h, hErr := rc.Hello(protocol.HelloReq{})
+			_ = rc.Close()
+			if hErr == nil && h.DaemonVersion == "v0.6.0-old" && h.SupportsLiveUpgrade {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for v0.6.0-old daemon at %s", sock)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Create two sessions: "main" (attached interactively) and "bg" (with scrollback).
+	for _, name := range []string{"main", "bg"} {
+		c := exec.Command(binOld, "--socket", sock, "new", name, "-d", "--", "/bin/sh")
+		c.Env = cleanEnv
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("create %s: %v\n%s", name, err, out)
+		}
+	}
+
+	// Seed rich scrollback output in background session "bg".
+	sendBG := exec.Command(binOld, "--socket", sock, "send", "bg", "echo BG_BEFORE_UPGRADE; i=1; while [ $i -le 40 ]; do echo BG_LINE_$i; i=$((i+1)); done", "--enter")
+	sendBG.Env = cleanEnv
+	if out, err := sendBG.CombinedOutput(); err != nil {
+		t.Fatalf("send to bg: %v\n%s", err, out)
+	}
+	waitBG := exec.Command(binOld, "--socket", sock, "wait", "bg", "--match", "BG_LINE_40", "--timeout", "5s")
+	waitBG.Env = cleanEnv
+	if out, err := waitBG.CombinedOutput(); err != nil {
+		t.Fatalf("wait bg output: %v\n%s", err, out)
+	}
+
+	// Attach an interactive PTY client (running binOld) to "main".
+	cliCmd := exec.Command(binOld, "--socket", sock, "attach", "main")
+	cliCmd.Env = cleanEnv
+	ptmx, err := pty.StartWithSize(cliCmd, &pty.Winsize{Rows: 24, Cols: 110})
+	if err != nil {
+		t.Fatalf("pty.StartWithSize: %v", err)
+	}
+	defer func() {
+		_ = ptmx.Close()
+		_ = cliCmd.Process.Kill()
+	}()
+
+	cliExited := make(chan error, 1)
+	go func() { cliExited <- cliCmd.Wait() }()
+
+	var mu sync.Mutex
+	outer := vt.New(24, 110, 2000)
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			n, rerr := ptmx.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				outer.Write(buf[:n])
+				mu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	screenText := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(outer.Capture(vt.CaptureOptions{JoinWrapped: false}), "\n")
+	}
+	inAlt := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return outer.InAltScreen
+	}
+	waitCond := func(desc string, cond func() bool) {
+		t.Helper()
+		dl := time.Now().Add(5 * time.Second)
+		for time.Now().Before(dl) {
+			if cond() {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s:\n%s", desc, screenText())
+	}
+
+	waitSessionAttached(t, binOld, sock, "main")
+
+	// Set shell state inside "main" before live upgrade.
+	_, _ = ptmx.Write([]byte("export SURVIVED_VAR=HELLO_LIVE_EXEC; echo MAIN_BEFORE_UPGRADE\r"))
+	waitCond("main shell output before upgrade", func() bool {
+		return strings.Contains(screenText(), "MAIN_BEFORE_UPGRADE")
+	})
+
+	// Open switcher and verify it displays daemon version v0.6.0-old.
+	_, _ = ptmx.Write([]byte{0x1c})
+	waitCond("switcher header shows v0.6.0-old", func() bool {
+		return inAlt() && strings.Contains(screenText(), "mplex v0.6.0-old")
+	})
+	_, _ = ptmx.Write([]byte{0x1b}) // Esc back to main
+	waitCond("switcher closed back to main", func() bool {
+		return !inAlt()
+	})
+
+	// 1. Preflight rejection: bad path and non-mplex binary (/bin/true) must fail cleanly
+	// without disturbing live sessions or disconnecting the client.
+	for _, badBin := range []string{filepath.Join(tmp, "does-not-exist"), "/bin/true"} {
+		badCmd := exec.Command(binNew, "--socket", sock, "reload", "--binary", badBin)
+		badCmd.Env = cleanEnv
+		if out, err := badCmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected reload with bad binary %q to fail, but succeeded:\n%s", badBin, out)
+		}
+	}
+
+	// 2. Live Upgrade #1: upgrade running daemon from v0.6.0-old -> v0.6.0-new while
+	// interactive client is attached in single-pane mode!
+	rel1 := exec.Command(binNew, "--socket", sock, "reload", "--binary", binNew, "--json")
+	rel1.Env = cleanEnv
+	rel1Out, err := rel1.CombinedOutput()
+	if err != nil {
+		t.Fatalf("reload #1 failed: %v\n%s", err, rel1Out)
+	}
+	var up1 liveUpgradeResult
+	if err := json.Unmarshal(rel1Out, &up1); err != nil {
+		t.Fatalf("unmarshal reload #1 JSON: %v\n%s", err, rel1Out)
+	}
+	if !up1.Upgraded || up1.FromVersion != "v0.6.0-old" || up1.ToVersion != "v0.6.0-new" || up1.Sessions != 2 {
+		t.Fatalf("unexpected reload #1 result: %+v", up1)
+	}
+
+	// Verify daemon kept the exact same PID across syscall.Exec!
+	if err := syscall.Kill(daemonPID, 0); err != nil {
+		t.Fatalf("daemon PID %d not alive after syscall.Exec: %v", daemonPID, err)
+	}
+
+	// Verify the interactive client stayed alive and reconnected transparently!
+	select {
+	case err := <-cliExited:
+		t.Fatalf("interactive client exited unexpectedly during live daemon upgrade: %v", err)
+	default:
+	}
+
+	// Send input to the STILL-ATTACHED client and confirm shell state ($SURVIVED_VAR) survived!
+	_, _ = ptmx.Write([]byte("echo AFTER_1:$SURVIVED_VAR\r"))
+	waitCond("attached client preserved shell env after live upgrade #1", func() bool {
+		return strings.Contains(screenText(), "AFTER_1:HELLO_LIVE_EXEC")
+	})
+
+	// Verify background session "bg" preserved its full scrollback across live upgrade!
+	capBG := exec.Command(binNew, "--socket", sock, "capture", "bg", "--scrollback")
+	capBG.Env = cleanEnv
+	capBGOut, err := capBG.CombinedOutput()
+	if err != nil {
+		t.Fatalf("capture bg --scrollback after upgrade: %v\n%s", err, capBGOut)
+	}
+	if !strings.Contains(string(capBGOut), "BG_BEFORE_UPGRADE") ||
+		!strings.Contains(string(capBGOut), "BG_LINE_1") ||
+		!strings.Contains(string(capBGOut), "BG_LINE_40") {
+		t.Fatalf("bg scrollback lost during live upgrade:\n%s", capBGOut)
+	}
+
+	// Open switcher on the v0.6.0-old client -> header must show version mismatch (daemon v0.6.0-new)!
+	_, _ = ptmx.Write([]byte{0x1c})
+	waitCond("switcher shows daemon v0.6.0-new mismatch", func() bool {
+		return inAlt() && strings.Contains(screenText(), "mplex v0.6.0-old (daemon v0.6.0-new)")
+	})
+
+	// 3. Live Upgrade #2: reload daemon WHILE THE SWITCHER IS OPEN (v0.6.0-new -> v0.6.0-old)!
+	rel2 := exec.Command(binOld, "--socket", sock, "reload", "--binary", binOld, "--json")
+	rel2.Env = cleanEnv
+	if out, err := rel2.CombinedOutput(); err != nil {
+		t.Fatalf("reload #2 while switcher open failed: %v\n%s", err, out)
+	}
+	// Open switcher must stay open and update its header live to remove the mismatch!
+	waitCond("open switcher updated daemon version live after reload #2", func() bool {
+		txt := screenText()
+		return inAlt() && strings.Contains(txt, "mplex v0.6.0-old") && !strings.Contains(txt, "daemon v0.6.0-new")
+	})
+	// Press Esc -> seamlessly re-attaches "main" on the newly exec'd daemon!
+	_, _ = ptmx.Write([]byte{0x1b})
+	waitCond("Esc after reload-in-switcher re-attached main", func() bool {
+		return !inAlt()
+	})
+	_, _ = ptmx.Write([]byte("echo AFTER_SWITCHER_RELOAD\r"))
+	waitCond("main responsive after reload while switcher was open", func() bool {
+		return strings.Contains(screenText(), "AFTER_SWITCHER_RELOAD")
+	})
+
+	// 3b. Run `mplex reload` directly from INSIDE the attached mplex session!
+	_, _ = ptmx.Write([]byte(binNew + " reload --binary " + binNew + "\r"))
+	waitCond("self-reload from inside attached session succeeded", func() bool {
+		return strings.Contains(screenText(), "Upgraded mplex daemon live: v0.6.0-old -> v0.6.0-new")
+	})
+
+	// 4. Live Upgrade #3: reload daemon WHILE IN SPLIT-PANE MODE + mplex follow running!
+	spCmd := exec.Command(binOld, "--socket", sock, "split", "-v", "bg")
+	spCmd.Env = cleanEnv
+	if out, err := spCmd.CombinedOutput(); err != nil {
+		t.Fatalf("mplex split -v bg: %v\n%s", err, out)
+	}
+	waitCond("split mode active before reload #3", func() bool {
+		txt := screenText()
+		return inAlt() && strings.Contains(txt, "│") && strings.Contains(txt, "BG_LINE_40")
+	})
+
+	var followBuf syncBuffer
+	followCmd := exec.Command(binOld, "--socket", sock, "follow", "bg")
+	followCmd.Env = cleanEnv
+	followCmd.Stdout = &followBuf
+	if err := followCmd.Start(); err != nil {
+		t.Fatalf("start mplex follow: %v", err)
+	}
+	defer func() {
+		_ = followCmd.Process.Kill()
+		_ = followCmd.Wait()
+	}()
+	// Confirm follow is connected before triggering reload #3.
+	time.Sleep(100 * time.Millisecond)
+
+	rel3 := exec.Command(binNew, "--socket", sock, "reload", "--binary", binNew)
+	rel3.Env = cleanEnv
+	if out, err := rel3.CombinedOutput(); err != nil {
+		t.Fatalf("reload #3 in split+follow mode failed: %v\n%s", err, out)
+	}
+
+	// Give client & follower a brief moment to reconnect, then type in focused split pane (bg)!
+	time.Sleep(150 * time.Millisecond)
+	_, _ = ptmx.Write([]byte("echo SPLIT_AND_FOLLOW_SURVIVED\r"))
+	waitCond("split pane survived reload #3 and stayed split", func() bool {
+		txt := screenText()
+		return inAlt() && strings.Contains(txt, "│") && strings.Contains(txt, "SPLIT_AND_FOLLOW_SURVIVED")
+	})
+	waitCond("mplex follow survived reload #3 and streamed live bytes", func() bool {
+		return strings.Contains(followBuf.String(), "SPLIT_AND_FOLLOW_SURVIVED")
+	})
+
+	// Verify daemon PID is STILL the exact same PID after 3 consecutive live upgrades!
+	if err := syscall.Kill(daemonPID, 0); err != nil {
+		t.Fatalf("daemon PID %d died after 3 live upgrades: %v", daemonPID, err)
+	}
+
+	// 5. Post-upgrade Wait4 reaping test: unsplit to focused pane (bg) and exit with code 42!
+	_, _ = ptmx.Write([]byte("\x1bz")) // Alt+z -> unsplit to bg
+	waitCond("unsplit to bg", func() bool {
+		return !inAlt() && strings.Contains(screenText(), "SPLIT_AND_FOLLOW_SURVIVED")
+	})
+	_, _ = ptmx.Write([]byte("exit 42\r"))
+	waitCond("post-upgrade child exit reaped exact exit code 42 via Wait4", func() bool {
+		txt := screenText()
+		return inAlt() && strings.Contains(txt, `Session "bg" exited (code 42)`)
+	})
+
+	// Clean detach with Ctrl+D.
+	_, _ = ptmx.Write([]byte{0x04})
+	select {
+	case err := <-cliExited:
+		if err != nil {
+			t.Fatalf("interactive client exited with error on Ctrl+D: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("interactive client did not exit cleanly after Ctrl+D")
 	}
 }

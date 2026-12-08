@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 
 	"github.com/EricWF/mplex/internal/protocol"
 	"github.com/EricWF/mplex/internal/vt"
@@ -20,12 +21,33 @@ import (
 
 const defaultScrollback = 10000
 
+// SessionSnapshot captures the complete serializable state of a live Session
+// for zero-downtime in-place daemon upgrade via syscall.Exec.
+type SessionSnapshot struct {
+	ID           string
+	Name         string
+	PID          int
+	PtmxFD       int
+	CreatedAt    time.Time
+	InitialCwd   string
+	Size         protocol.WinSize
+	LastSeenGen  uint64
+	LastSeenBell uint64
+	LastActiveAt time.Time
+	VT           vt.TerminalSnapshot
+}
+
 // Session owns a single persistent PTY shell/process and its shadow VT emulator.
 type Session struct {
 	id         string
 	daemon     *Daemon
 	ptmx       *os.File
+	ptmxFD     int
+	wakeR      *os.File
+	wakeW      *os.File
+	wakeRFD    int
 	cmd        *exec.Cmd
+	pid        int
 	createdAt  time.Time
 	initialCwd string
 
@@ -48,10 +70,32 @@ type Session struct {
 	queryReplyCh chan []byte
 	done         chan struct{}
 	readDone     chan struct{}
+	readDoneOnce sync.Once
 	waitDone     chan struct{}
 	lastReadUnix atomic.Int64
+	closing      atomic.Bool
+	frozen       atomic.Bool
+	freezeMu     sync.Mutex
+	freezeDone   chan struct{}
 	closeOnce    sync.Once
 	killOnce     sync.Once
+}
+
+func rawFileFD(f *os.File) (int, error) {
+	if f == nil {
+		return -1, errors.New("nil file")
+	}
+	sc, err := f.SyscallConn()
+	if err != nil {
+		return int(f.Fd()), nil
+	}
+	rawFD := -1
+	if err := sc.Control(func(fd uintptr) {
+		rawFD = int(fd)
+	}); err != nil {
+		return -1, err
+	}
+	return rawFD, nil
 }
 
 func newSession(d *Daemon, id, name string, req protocol.CreateReq, socketPath string) (*Session, error) {
@@ -137,6 +181,31 @@ func newSession(d *Daemon, id, name string, req protocol.CreateReq, socketPath s
 		return nil, fmt.Errorf("start pty: %w", err)
 	}
 
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		_ = ptmx.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+		return nil, fmt.Errorf("create wakeup pipe: %w", err)
+	}
+	ptmxFD, err := rawFileFD(ptmx)
+	if err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
+		_ = ptmx.Close()
+		return nil, fmt.Errorf("inspect pty fd: %w", err)
+	}
+	wakeRFD, err := rawFileFD(wakeR)
+	if err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
+		_ = ptmx.Close()
+		return nil, fmt.Errorf("inspect wakeup pipe fd: %w", err)
+	}
+	_ = unix.SetNonblock(wakeRFD, true)
+
 	termVT := vt.New(rows, cols, scrollback)
 	termVT.SetPixelSize(int(xPixel), int(yPixel))
 	envCaps, envCertain := vt.DetectGraphicsCaps("", "", req.Env)
@@ -155,12 +224,22 @@ func newSession(d *Daemon, id, name string, req protocol.CreateReq, socketPath s
 	termVT.CachedOSC10 = profile.cachedOSC10
 	termVT.CachedOSC11 = profile.cachedOSC11
 
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+
 	now := time.Now()
 	s := &Session{
 		id:           id,
 		daemon:       d,
 		ptmx:         ptmx,
+		ptmxFD:       ptmxFD,
+		wakeR:        wakeR,
+		wakeW:        wakeW,
+		wakeRFD:      wakeRFD,
 		cmd:          cmd,
+		pid:          pid,
 		createdAt:    now,
 		initialCwd:   cwd,
 		name:         name,
@@ -174,10 +253,154 @@ func newSession(d *Daemon, id, name string, req protocol.CreateReq, socketPath s
 		waitDone:     make(chan struct{}),
 	}
 
+	s.startLoops()
+	return s, nil
+}
+
+// restoreSession reconstructs a live Session after an in-place daemon execve
+// from a SessionSnapshot and its inherited PTY master file descriptor.
+func restoreSession(d *Daemon, snap SessionSnapshot, ptmx *os.File) (*Session, error) {
+	if ptmx == nil {
+		return nil, errors.New("nil restored ptmx")
+	}
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("create wakeup pipe: %w", err)
+	}
+	ptmxFD, err := rawFileFD(ptmx)
+	if err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
+		return nil, fmt.Errorf("inspect restored pty fd: %w", err)
+	}
+	wakeRFD, err := rawFileFD(wakeR)
+	if err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
+		return nil, fmt.Errorf("inspect wakeup pipe fd: %w", err)
+	}
+	_ = unix.SetNonblock(wakeRFD, true)
+
+	termVT := vt.RestoreTerminal(snap.VT)
+	s := &Session{
+		id:           snap.ID,
+		daemon:       d,
+		ptmx:         ptmx,
+		ptmxFD:       ptmxFD,
+		wakeR:        wakeR,
+		wakeW:        wakeW,
+		wakeRFD:      wakeRFD,
+		pid:          snap.PID,
+		createdAt:    snap.CreatedAt,
+		initialCwd:   snap.InitialCwd,
+		name:         snap.Name,
+		vt:           termVT,
+		size:         snap.Size,
+		followers:    make(map[*ClientConn]struct{}),
+		lastSeenGen:  snap.LastSeenGen,
+		lastSeenBell: snap.LastSeenBell,
+		lastActiveAt: snap.LastActiveAt,
+		queryReplyCh: make(chan []byte, 64),
+		done:         make(chan struct{}),
+		readDone:     make(chan struct{}),
+		waitDone:     make(chan struct{}),
+	}
+
+	return s, nil
+}
+
+func (s *Session) startLoops() {
 	go s.queryReplyLoop()
 	go s.readLoop()
 	go s.waitLoop()
-	return s, nil
+}
+
+// FreezeForUpgrade pauses the session's PTY reader loop without closing ptmx,
+// so any subsequent child output stays safely buffered in the kernel PTY queue
+// until the exec'd daemon resumes reading. Returns false if the session already
+// exited before freezing.
+func (s *Session) FreezeForUpgrade() bool {
+	s.freezeMu.Lock()
+	if s.closing.Load() {
+		s.freezeMu.Unlock()
+		return false
+	}
+	ack := make(chan struct{})
+	s.freezeDone = ack
+	s.frozen.Store(true)
+	s.freezeMu.Unlock()
+
+	if s.wakeW != nil {
+		_, _ = s.wakeW.Write([]byte{1})
+	}
+
+	select {
+	case <-ack:
+		return !s.IsExited()
+	case <-s.readDone:
+		return false
+	}
+}
+
+// UnfreezeAfterFailedUpgrade resumes a previously frozen session's PTY reader
+// loop when an upgrade attempt aborts before execve.
+func (s *Session) UnfreezeAfterFailedUpgrade() {
+	s.freezeMu.Lock()
+	defer s.freezeMu.Unlock()
+	if !s.frozen.Load() || s.closing.Load() || s.IsExited() {
+		s.frozen.Store(false)
+		return
+	}
+	// Drain any wakeup bytes from the non-blocking pipe before restarting poll.
+	var drain [64]byte
+	for {
+		n, err := unix.Read(s.wakeRFD, drain[:])
+		if n <= 0 || err != nil {
+			break
+		}
+	}
+	s.freezeDone = nil
+	s.frozen.Store(false)
+	go s.readLoop()
+}
+
+// Snapshot serializes the session's metadata and full shadow VT state.
+// Must be called after FreezeForUpgrade succeeds.
+func (s *Session) Snapshot() SessionSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionSnapshot{
+		ID:           s.id,
+		Name:         s.name,
+		PID:          s.pid,
+		PtmxFD:       s.ptmxFD,
+		CreatedAt:    s.createdAt,
+		InitialCwd:   s.initialCwd,
+		Size:         s.size,
+		LastSeenGen:  s.lastSeenGen,
+		LastSeenBell: s.lastSeenBell,
+		LastActiveAt: s.lastActiveAt,
+		VT:           s.vt.Snapshot(),
+	}
+}
+
+func (s *Session) closeIO() {
+	s.closeOnce.Do(func() {
+		s.closing.Store(true)
+		close(s.done)
+		if s.wakeW != nil {
+			_ = s.wakeW.Close()
+		}
+		if !s.frozen.Load() {
+			<-s.readDone
+		}
+		if s.ptmx != nil {
+			_ = s.ptmx.Close()
+		}
+		if s.wakeR != nil {
+			_ = s.wakeR.Close()
+		}
+	})
 }
 
 func lookupEnv(env []string, key string) string {
@@ -220,7 +443,7 @@ func (s *Session) queryReplyLoop() {
 		case <-s.done:
 			return
 		case reply := <-s.queryReplyCh:
-			if len(reply) > 0 {
+			if len(reply) > 0 && !s.frozen.Load() && !s.closing.Load() {
 				_, _ = s.ptmx.Write(reply)
 			}
 		}
@@ -228,9 +451,66 @@ func (s *Session) queryReplyLoop() {
 }
 
 func (s *Session) readLoop() {
-	defer close(s.readDone)
+	pausedForUpgrade := false
+	defer func() {
+		if pausedForUpgrade {
+			s.freezeMu.Lock()
+			ch := s.freezeDone
+			s.freezeDone = nil
+			s.freezeMu.Unlock()
+			if ch != nil {
+				close(ch)
+			}
+		} else {
+			s.readDoneOnce.Do(func() { close(s.readDone) })
+		}
+	}()
 	buf := make([]byte, 32*1024)
 	for {
+		if s.frozen.Load() {
+			pausedForUpgrade = true
+			return
+		}
+		if s.closing.Load() {
+			return
+		}
+
+		pfds := []unix.PollFd{
+			{Fd: int32(s.ptmxFD), Events: unix.POLLIN},
+			{Fd: int32(s.wakeRFD), Events: unix.POLLIN},
+		}
+		nPoll, pollErr := unix.Poll(pfds, -1)
+		if pollErr != nil {
+			if errors.Is(pollErr, unix.EINTR) {
+				continue
+			}
+			return
+		}
+		if nPoll == 0 {
+			continue
+		}
+		if s.frozen.Load() {
+			pausedForUpgrade = true
+			return
+		}
+		if s.closing.Load() {
+			return
+		}
+		if pfds[1].Revents != 0 {
+			if pfds[1].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+				return
+			}
+			var drain [64]byte
+			_, _ = unix.Read(s.wakeRFD, drain[:])
+			continue
+		}
+		if pfds[0].Revents&unix.POLLNVAL != 0 {
+			return
+		}
+		if pfds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
+			continue
+		}
+
 		n, err := s.ptmx.Read(buf)
 		if n > 0 {
 			s.lastReadUnix.Store(time.Now().UnixNano())
@@ -300,15 +580,44 @@ func (s *Session) readLoop() {
 	}
 }
 
+func (s *Session) waitPID(pid int) int {
+	for {
+		var ws unix.WaitStatus
+		_, err := unix.Wait4(pid, &ws, 0, nil)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if errors.Is(err, unix.ECHILD) {
+				// Process already reaped or not a direct child: wait until PTY closes.
+				<-s.readDone
+				return 0
+			}
+			return 1
+		}
+		if ws.Exited() {
+			return ws.ExitStatus()
+		}
+		if ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return 0
+	}
+}
+
 func (s *Session) waitLoop() {
 	exitCode := 0
-	if err := s.cmd.Wait(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = 1
+	if s.cmd != nil {
+		if err := s.cmd.Wait(); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				exitCode = 1
+			}
 		}
+	} else if s.pid > 0 {
+		exitCode = s.waitPID(s.pid)
 	}
 	close(s.waitDone)
 
@@ -327,17 +636,20 @@ func (s *Session) waitLoop() {
 		case <-s.readDone:
 			goto drained
 		case <-time.After(drainIdleTimeout):
+			// Never tear down the PTY while a live daemon upgrade is freezing
+			// sessions for syscall.Exec; if exec succeeds this goroutine is
+			// replaced, and if exec fails it will unfreeze and resume draining.
+			if s.frozen.Load() {
+				continue
+			}
 			last := time.Unix(0, s.lastReadUnix.Load())
 			if time.Now().After(drainDeadline) || time.Since(last) >= drainIdleTimeout {
 				// A lingering child still holds the slave PTY open: send SIGHUP to
 				// the session process group and close the PTY master to tear down.
-				if s.cmd != nil && s.cmd.Process != nil {
-					_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
+				if s.pid > 0 {
+					_ = syscall.Kill(-s.pid, syscall.SIGHUP)
 				}
-				s.closeOnce.Do(func() {
-					close(s.done)
-					_ = s.ptmx.Close()
-				})
+				s.closeIO()
 				select {
 				case <-s.readDone:
 				case <-time.After(50 * time.Millisecond):
@@ -348,10 +660,7 @@ func (s *Session) waitLoop() {
 	}
 
 drained:
-	s.closeOnce.Do(func() {
-		close(s.done)
-		_ = s.ptmx.Close()
-	})
+	s.closeIO()
 
 	s.mu.Lock()
 	s.exited = true
@@ -824,10 +1133,7 @@ func (s *Session) Info() protocol.SessionInfo {
 }
 
 func (s *Session) infoLocked() protocol.SessionInfo {
-	pid := 0
-	if s.cmd != nil && s.cmd.Process != nil {
-		pid = s.cmd.Process.Pid
-	}
+	pid := s.pid
 	fgCmd, procCwd := inspectForegroundProc(s.ptmx, pid)
 	cwd := procCwd
 	if cwd == "" {
@@ -877,12 +1183,11 @@ func (s *Session) Rename(newName string) {
 // Kill terminates the session's process group cleanly, escalating from SIGHUP
 // to SIGTERM and SIGKILL if the process ignores hangup signals.
 func (s *Session) Kill() {
-	if s.cmd != nil && s.cmd.Process != nil {
-		proc := s.cmd.Process
-		pid := proc.Pid
+	if s.pid > 0 {
+		pid := s.pid
 		// Send SIGHUP to the entire foreground/session process group.
 		_ = syscall.Kill(-pid, syscall.SIGHUP)
-		_ = proc.Signal(syscall.SIGHUP)
+		_ = syscall.Kill(pid, syscall.SIGHUP)
 
 		s.killOnce.Do(func() {
 			go func() {
@@ -896,7 +1201,7 @@ func (s *Session) Kill() {
 					default:
 					}
 					_ = syscall.Kill(-pid, syscall.SIGTERM)
-					_ = proc.Signal(syscall.SIGTERM)
+					_ = syscall.Kill(pid, syscall.SIGTERM)
 				}
 				select {
 				case <-s.waitDone:
@@ -908,13 +1213,10 @@ func (s *Session) Kill() {
 					default:
 					}
 					_ = syscall.Kill(-pid, syscall.SIGKILL)
-					_ = proc.Signal(syscall.SIGKILL)
+					_ = syscall.Kill(pid, syscall.SIGKILL)
 				}
 			}()
 		})
 	}
-	s.closeOnce.Do(func() {
-		close(s.done)
-		_ = s.ptmx.Close()
-	})
+	s.closeIO()
 }

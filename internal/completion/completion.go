@@ -135,6 +135,7 @@ complete -c mplex -n __mplex_needs_command -a restore -d 'Restore sessions from 
 complete -c mplex -n __mplex_needs_command -a config -d 'Inspect or initialize configuration'
 complete -c mplex -n __mplex_needs_command -a completion -d 'Generate shell completion script'
 complete -c mplex -n __mplex_needs_command -a update -d 'Check for updates and upgrade in place'
+complete -c mplex -n __mplex_needs_command -a reload -d 'Live-upgrade running daemon without closing sessions'
 complete -c mplex -n __mplex_needs_command -a version -d 'Print version and exit'
 complete -c mplex -n __mplex_needs_command -a help -d 'Show help information'
 
@@ -278,6 +279,11 @@ complete -c mplex -n '__mplex_using_command update upgrade' -s y -l yes -d 'Upgr
 complete -c mplex -n '__mplex_using_command update upgrade' -l force -d 'Install latest release even if up to date'
 complete -c mplex -n '__mplex_using_command update upgrade' -l json -d 'Output result as JSON'
 complete -c mplex -n '__mplex_using_command update upgrade' -l socket -r -F -d 'Daemon Unix socket path'
+
+# reload
+complete -c mplex -n '__mplex_using_command reload' -l binary -r -F -d 'Path to mplex binary to exec into'
+complete -c mplex -n '__mplex_using_command reload' -l json -d 'Output result as JSON'
+complete -c mplex -n '__mplex_using_command reload' -l socket -r -F -d 'Daemon Unix socket path'
 `
 
 const zshScript = `#compdef mplex
@@ -351,6 +357,7 @@ _mplex() {
         'config:Inspect or initialize configuration'
         'completion:Generate shell completion script'
         'update:Check for updates and upgrade in place'
+        'reload:Live-upgrade running daemon without closing sessions'
         'version:Print version and exit'
         'help:Show help information'
     )
@@ -549,6 +556,12 @@ _mplex() {
                         '--json[Output result as JSON]' \
                         '--socket=[Daemon Unix socket path]:socket file:_files'
                     ;;
+                reload)
+                    _arguments \
+                        '--binary=[Path to mplex binary to exec into]:binary file:_files' \
+                        '--json[Output result as JSON]' \
+                        '--socket=[Daemon Unix socket path]:socket file:_files'
+                    ;;
             esac
             ;;
     esac
@@ -610,7 +623,7 @@ _mplex_completions() {
 
     # Complete values for option flags that expect paths or specific keywords.
     case "$prev" in
-        --socket|--file)
+        --socket|--file|--binary)
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
@@ -633,7 +646,7 @@ _mplex_completions() {
     esac
 
     local global_flags="--socket --key --last-key --split-v-key --split-h-key --unsplit-key --focus-left-key --focus-right-key --focus-up-key --focus-down-key --scrollback --replay-lines --window-title --naming --pick --nested --version --help"
-    local commands="new attach switch last split unsplit focus list status whoami capture read logs send follow wait mcp rename kill detach save restore config completion update version help"
+    local commands="new attach switch last split unsplit focus list status whoami capture read logs send follow wait mcp rename kill detach save restore config completion update reload version help"
 
     local sessions=""
     _mplex_load_sessions() {
@@ -736,6 +749,9 @@ _mplex_completions() {
             ;;
         update|upgrade)
             flags="--check -y --yes --force --json --socket"
+            ;;
+        reload)
+            flags="--binary --json --socket"
             ;;
         version|help)
             return 0

@@ -787,9 +787,11 @@ func TestSwitcherStableOrderOnRenameKillAndEvents(t *testing.T) {
 		t.Fatalf("unexpected state after rename: entry=%+v selected=%d", st.entries[1].result.Session, st.selected)
 	}
 
-	// Kill s2: remaining sessions stay [s1, s3] without s3 jumping ahead of s1.
-	st.handleInput([]byte{0x18}) // Ctrl+X
-	st.handleInput([]byte("y"))
+	// Kill s2 via delete mode (Ctrl+X pre-marks s2 -> Enter confirms -> y executes):
+	// remaining sessions stay [s1, s3] without s3 jumping ahead of s1.
+	st.handleInput([]byte{0x18}) // Ctrl+X (enter delete mode, pre-marks s2)
+	st.handleInput([]byte{'\r'}) // Enter (confirm batch kill)
+	st.handleInput([]byte("y"))  // y (execute)
 	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s3"}, "after kill")
 	if st.currentSelectedID() != "s3" || st.selected != 1 {
 		t.Fatalf("expected s3 at index 1 after killing s2, got id=%q idx=%d", st.currentSelectedID(), st.selected)
@@ -965,5 +967,214 @@ func TestSwitcherReopenPicksUpFreshActiveFirstOrder(t *testing.T) {
 	})
 	if res2.Action != ActionSelect || res2.Target != "s2" {
 		t.Fatalf("second open: expected Enter to select newly active s2 first, got %+v", res2)
+	}
+}
+
+func TestSwitcherCtrlDDetachesAndCtrlQIsIgnored(t *testing.T) {
+	sessions := []protocol.SessionInfo{
+		{ID: "s1", Name: "main", Attached: true},
+	}
+
+	// Ctrl+Q (0x11) must NOT detach; Ctrl+D (0x04) must detach cleanly.
+	inCh := make(chan []byte, 4)
+	inCh <- []byte{0x11} // Ctrl+Q (ignored)
+	inCh <- []byte{0x04} // Ctrl+D (detach)
+	var out bytes.Buffer
+	res := Run(Config{
+		CurrentSessionID: "s1",
+		AllowCancel:      true,
+		Rows:             24,
+		Cols:             100,
+		RefreshInterval:  -1,
+		InputCh:          inCh,
+		Out:              &out,
+		Callbacks: Callbacks{
+			ListSessions: func() ([]protocol.SessionInfo, error) { return sessions, nil },
+		},
+	})
+	if res.Action != ActionDetach {
+		t.Fatalf("expected ActionDetach on Ctrl+D, got %+v", res)
+	}
+	frame := out.String()
+	if strings.Contains(frame, "Ctrl+Q") {
+		t.Fatalf("footer should no longer advertise Ctrl+Q")
+	}
+	if !strings.Contains(frame, "Ctrl+D:detach") {
+		t.Fatalf("expected Ctrl+D:detach hint in footer")
+	}
+}
+
+func TestSwitcherDeleteModeBatchSelectionAndConfirm(t *testing.T) {
+	curList := []protocol.SessionInfo{
+		{ID: "s1", Name: "keep-me", Attached: true},
+		{ID: "s2", Name: "tmp-1"},
+		{ID: "s3", Name: "tmp-2"},
+		{ID: "s4", Name: "tmp-3"},
+	}
+	var killed []string
+
+	var out bytes.Buffer
+	st := &state{
+		cfg: Config{
+			CurrentSessionID: "s1",
+			AllowCancel:      true,
+			Rows:             24,
+			Cols:             110,
+			Out:              &out,
+			Callbacks: Callbacks{
+				ListSessions: func() ([]protocol.SessionInfo, error) {
+					cp := make([]protocol.SessionInfo, len(curList))
+					copy(cp, curList)
+					return cp, nil
+				},
+				KillSession: func(target string) error {
+					killed = append(killed, target)
+					next := curList[:0]
+					for _, s := range curList {
+						if s.ID != target {
+							next = append(next, s)
+						}
+					}
+					curList = next
+					return nil
+				},
+			},
+		},
+		rows:         24,
+		cols:         110,
+		previewCache: make(map[string]previewCacheEntry),
+	}
+
+	st.reloadSessions()
+	st.rebuildEntries()
+	st.selectInitial() // starts on s1 (index 0)
+
+	// Move to s2 (index 1) and press Ctrl+X -> enters delete mode with s2 pre-marked!
+	st.moveSelection(1)
+	st.handleInput([]byte{0x18})
+	if st.mode != modeDelete || !st.deleteMarked["s2"] || len(st.markedTargets()) != 1 {
+		t.Fatalf("expected modeDelete with s2 pre-marked, mode=%v marked=%v", st.mode, st.deleteMarked)
+	}
+
+	// Render in delete mode -> shows banner and [x] / [ ] checkboxes.
+	out.Reset()
+	st.render()
+	frame := out.String()
+	if !strings.Contains(frame, "delete mode · 1 marked") || !strings.Contains(frame, "[x]") || !strings.Contains(frame, "[ ]") {
+		t.Fatalf("missing delete mode UI indicators in frame:\n%s", frame)
+	}
+
+	// Press j -> moves to s3; Tab marks s3 and advances to s4!
+	st.handleInput([]byte("j"))
+	if st.currentSelectedID() != "s3" {
+		t.Fatalf("expected j to move to s3, got %q", st.currentSelectedID())
+	}
+	st.handleInput([]byte{'\t'})
+	if !st.deleteMarked["s3"] || st.currentSelectedID() != "s4" {
+		t.Fatalf("expected Tab to mark s3 and move to s4, marked=%v cur=%q", st.deleteMarked, st.currentSelectedID())
+	}
+
+	// Mouse left-click on row 8 (y=5 is s1, 6 is s2, 7 is s3, 8 is s4) toggles s4 ON!
+	st.handleInput([]byte("\x1b[<0;5;8M"))
+	if !st.deleteMarked["s4"] || len(st.markedTargets()) != 3 {
+		t.Fatalf("expected mouse click to mark s4 (total 3), marked=%v", st.deleteMarked)
+	}
+
+	// Space toggles s4 OFF, then Space toggles s4 back ON.
+	st.handleInput([]byte(" "))
+	if st.deleteMarked["s4"] {
+		t.Fatalf("expected Space to unmark s4")
+	}
+	st.handleInput([]byte(" "))
+	if !st.deleteMarked["s4"] {
+		t.Fatalf("expected second Space to re-mark s4")
+	}
+
+	// Enter -> opens single batch confirmation prompt for all 3 sessions!
+	st.handleInput([]byte{'\r'})
+	if st.mode != modeConfirmKill || len(st.killTargets) != 3 {
+		t.Fatalf("expected modeConfirmKill with 3 targets, mode=%v targets=%d", st.mode, len(st.killTargets))
+	}
+	out.Reset()
+	st.render()
+	if !strings.Contains(out.String(), "Kill 3 sessions (tmp-1, tmp-2, tmp-3)?") {
+		t.Fatalf("unexpected batch confirm prompt:\n%s", out.String())
+	}
+
+	// Pressing 'n' returns to modeDelete WITH all 3 marks still intact!
+	st.handleInput([]byte("n"))
+	if st.mode != modeDelete || len(st.markedTargets()) != 3 {
+		t.Fatalf("expected 'n' to return to modeDelete preserving 3 marks, mode=%v marks=%d", st.mode, len(st.markedTargets()))
+	}
+
+	// Unmark s3 via k + x, then Enter -> y kills s2 and s4 together in one confirmation!
+	st.handleInput([]byte("kx"))
+	if st.deleteMarked["s3"] || len(st.markedTargets()) != 2 {
+		t.Fatalf("expected s3 unmarked (2 left), marked=%v", st.deleteMarked)
+	}
+	st.handleInput([]byte("\ry"))
+	if st.mode != modeBrowse {
+		t.Fatalf("expected modeBrowse after batch delete, got %v", st.mode)
+	}
+	assertIDOrder(t, killed, []string{"s2", "s4"}, "killed session IDs")
+	assertIDOrder(t, entrySessionIDs(st.entries), []string{"s1", "s3"}, "remaining sessions")
+	if st.notice != "Killed 2 sessions" {
+		t.Fatalf("notice = %q, want %q", st.notice, "Killed 2 sessions")
+	}
+
+	// Test 'a' (toggle all visible) + Esc cancel leaves sessions untouched!
+	st.handleInput([]byte{0x18}) // Ctrl+X
+	st.handleInput([]byte("a"))  // marks both s1 and s3
+	if len(st.markedTargets()) != 2 {
+		t.Fatalf("expected 'a' to mark all 2 sessions, got %d", len(st.markedTargets()))
+	}
+	st.handleInput([]byte("a")) // second 'a' clears all
+	if len(st.markedTargets()) != 0 {
+		t.Fatalf("expected second 'a' to clear all marks, got %d", len(st.markedTargets()))
+	}
+	st.handleInput([]byte{'\r'}) // Enter with 0 marked stays in delete mode with notice
+	if st.mode != modeDelete {
+		t.Fatalf("expected Enter with 0 marked to stay in modeDelete, got %v", st.mode)
+	}
+	st.handleInput([]byte{0x1b}) // Esc exits delete mode cleanly
+	if st.mode != modeBrowse {
+		t.Fatalf("expected Esc to exit delete mode, got %v", st.mode)
+	}
+}
+
+func TestSwitcherHeaderShowsDaemonVersion(t *testing.T) {
+	sessions := []protocol.SessionInfo{{ID: "s1", Name: "main"}}
+
+	renderHeader := func(daemonVer, clientVer string) string {
+		var out bytes.Buffer
+		st := &state{
+			cfg: Config{
+				DaemonVersion: daemonVer,
+				ClientVersion: clientVer,
+				Rows:          20,
+				Cols:          100,
+				Out:           &out,
+				Callbacks: Callbacks{
+					ListSessions: func() ([]protocol.SessionInfo, error) { return sessions, nil },
+				},
+			},
+			rows:         20,
+			cols:         100,
+			previewCache: make(map[string]previewCacheEntry),
+		}
+		st.reloadSessions()
+		st.rebuildEntries()
+		st.render()
+		return out.String()
+	}
+
+	if got := renderHeader("v0.5.1", "v0.5.1"); !strings.Contains(got, "v0.5.1") || strings.Contains(got, "(daemon") {
+		t.Fatalf("matching version header unexpected:\n%s", got)
+	}
+	if got := renderHeader("v0.5.0", "v0.5.1"); !strings.Contains(got, "v0.5.1") || !strings.Contains(got, "(daemon v0.5.0)") {
+		t.Fatalf("mismatched version header unexpected:\n%s", got)
+	}
+	if got := renderHeader("", "v0.5.1"); !strings.Contains(got, "(older daemon)") {
+		t.Fatalf("older daemon header unexpected:\n%s", got)
 	}
 }

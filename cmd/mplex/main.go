@@ -204,6 +204,9 @@ func run(args []string) error {
 	case "update", "upgrade":
 		return runUpdateCmd(socketPath, rest)
 
+	case "reload":
+		return runReloadCmd(socketPath, rest)
+
 	case "daemon":
 		return runDaemonCmd(socketPath, rest)
 
@@ -267,14 +270,15 @@ func run(args []string) error {
 			return err
 		}
 		return client.RunInteractive(client.Options{
-			SocketPath:  socketPath,
-			Trigger:     hs.Switcher,
-			Hotkeys:     hs,
-			OpenPicker:  *openPicker,
-			Scrollback:  scrollback,
-			ReplayLines: replayLines,
-			WindowTitle: windowTitle,
-			NamingMode:  namingMode,
+			SocketPath:    socketPath,
+			Trigger:       hs.Switcher,
+			Hotkeys:       hs,
+			OpenPicker:    *openPicker,
+			Scrollback:    scrollback,
+			ReplayLines:   replayLines,
+			WindowTitle:   windowTitle,
+			NamingMode:    namingMode,
+			ClientVersion: currentVersion(),
 		})
 
 	default:
@@ -298,19 +302,32 @@ func run(args []string) error {
 			ReplayLines:     replayLines,
 			WindowTitle:     windowTitle,
 			NamingMode:      namingMode,
+			ClientVersion:   currentVersion(),
 		})
 	}
 }
 
 func runDaemonCmd(socketPath string, args []string) error {
+	if len(args) > 0 && (args[0] == "upgrade" || args[0] == "reload") {
+		return runReloadCmd(socketPath, args[1:])
+	}
+
 	fs := flag.NewFlagSet("mplex daemon", flag.ContinueOnError)
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	restoreFD := fs.Int("restore-fd", -1, "internal: inherited fd carrying serialized daemon state")
+	checkRestore := fs.Bool("check-restore", false, "internal: verify live-upgrade support and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if *checkRestore {
+		fmt.Println("mplex-restore-ok")
+		return nil
+	}
+
 	d := daemon.New(socketPath)
 	d.AutoExitOnEmpty = true
+	d.Version = currentVersion()
 	// Catch SIGHUP instead of inheriting SIG_IGN so spawned PTY shells reset
 	// SIGHUP to SIG_DFL across execve and terminate cleanly on `mplex kill`.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP)
@@ -320,6 +337,9 @@ func runDaemonCmd(socketPath string, args []string) error {
 		<-sigCh
 		_ = d.Close()
 	}()
+	if *restoreFD >= 0 {
+		return d.StartFromRestoreFD(*restoreFD)
+	}
 	return d.Start()
 }
 
@@ -495,16 +515,17 @@ func runNewCmd(eff effectiveConfig, nested bool, args []string) error {
 		return err
 	}
 	return client.RunInteractive(client.Options{
-		SocketPath:  socketPath,
-		Trigger:     hs.Switcher,
-		Hotkeys:     hs,
-		CreateName:  name,
-		CreateCwd:   startDir,
-		CreateCmd:   cmdArgs,
-		Scrollback:  scrollback,
-		ReplayLines: replayLines,
-		WindowTitle: windowTitle,
-		NamingMode:  namingMode,
+		SocketPath:    socketPath,
+		Trigger:       hs.Switcher,
+		Hotkeys:       hs,
+		CreateName:    name,
+		CreateCwd:     startDir,
+		CreateCmd:     cmdArgs,
+		Scrollback:    scrollback,
+		ReplayLines:   replayLines,
+		WindowTitle:   windowTitle,
+		NamingMode:    namingMode,
+		ClientVersion: currentVersion(),
 	})
 }
 
@@ -566,6 +587,7 @@ func runAttachCmd(eff effectiveConfig, nested bool, args []string) error {
 		ReplayLines:     replayLines,
 		WindowTitle:     windowTitle,
 		NamingMode:      namingMode,
+		ClientVersion:   currentVersion(),
 	})
 }
 
@@ -689,17 +711,19 @@ func runSwitchCmd(eff effectiveConfig, args []string) error {
 			ReplayLines:   replayLines,
 			WindowTitle:   windowTitle,
 			NamingMode:    namingMode,
+			ClientVersion: currentVersion(),
 		})
 	}
 	return client.RunInteractive(client.Options{
-		SocketPath:  socketPath,
-		Trigger:     hs.Switcher,
-		Hotkeys:     hs,
-		OpenPicker:  true,
-		Scrollback:  scrollback,
-		ReplayLines: replayLines,
-		WindowTitle: windowTitle,
-		NamingMode:  namingMode,
+		SocketPath:    socketPath,
+		Trigger:       hs.Switcher,
+		Hotkeys:       hs,
+		OpenPicker:    true,
+		Scrollback:    scrollback,
+		ReplayLines:   replayLines,
+		WindowTitle:   windowTitle,
+		NamingMode:    namingMode,
+		ClientVersion: currentVersion(),
 	})
 }
 
@@ -911,31 +935,75 @@ func runFollowCmd(socketPath string, args []string) error {
 }
 
 func followSession(socketPath, target string, includeHistory bool, lines int) error {
-	rc, err := client.Dial(socketPath, os.Stdout)
-	if err != nil {
-		return fmt.Errorf("daemon not running: %w", err)
-	}
-	defer rc.Close()
-
-	if _, err := rc.Follow(protocol.FollowReq{
-		Target:         target,
-		IncludeHistory: includeHistory,
-		Lines:          lines,
-	}); err != nil {
-		return err
-	}
-
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	select {
-	case <-sigCh:
-		return nil
-	case <-rc.SessionExitedCh:
-		return nil
-	case <-rc.Done():
-		return nil
+	first := true
+	for {
+		rc, err := client.Dial(socketPath, os.Stdout)
+		if err != nil {
+			return fmt.Errorf("daemon not running: %w", err)
+		}
+
+		if _, err := rc.Follow(protocol.FollowReq{
+			Target:         target,
+			IncludeHistory: first && includeHistory,
+			Lines:          lines,
+		}); err != nil {
+			_ = rc.Close()
+			return err
+		}
+		first = false
+
+		reloading := false
+		select {
+		case <-sigCh:
+			_ = rc.Close()
+			return nil
+		case <-rc.SessionExitedCh:
+			_ = rc.Close()
+			return nil
+		case <-rc.ReloadingCh:
+			reloading = true
+		case <-rc.Done():
+			reloading = rc.IsReloading()
+		}
+
+		if !reloading {
+			_ = rc.Close()
+			return nil
+		}
+
+		// Wait for old daemon execve to close the socket, then reconnect seamlessly.
+		select {
+		case <-rc.Done():
+		case <-sigCh:
+			_ = rc.Close()
+			return nil
+		case <-time.After(1500 * time.Millisecond):
+		}
+		_ = rc.Close()
+
+		deadline := time.Now().Add(5 * time.Second)
+		ready := false
+		for time.Now().Before(deadline) {
+			select {
+			case <-sigCh:
+				return nil
+			default:
+			}
+			probe, dialErr := client.Dial(socketPath, nil)
+			if dialErr == nil {
+				_ = probe.Close()
+				ready = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !ready {
+			return fmt.Errorf("daemon disconnected during live reload")
+		}
 	}
 }
 
@@ -1220,19 +1288,149 @@ func runUpdateCmd(socketPath string, args []string) error {
 		return err
 	}
 	if *jsonOut {
-		return writeJSON(map[string]any{
+		payload := map[string]any{
 			"current_version": cur,
 			"latest_version":  res.LatestVersion,
 			"upgraded":        true,
 			"target_path":     target,
-		})
+		}
+		if daemonRes, dErr := liveUpgradeDaemon(socketPath, target); dErr == nil {
+			payload["daemon_upgraded"] = true
+			payload["daemon_from_version"] = daemonRes.FromVersion
+			payload["daemon_to_version"] = daemonRes.ToVersion
+			payload["daemon_sessions"] = daemonRes.Sessions
+		} else if !errors.Is(dErr, errDaemonNotRunning) {
+			payload["daemon_upgraded"] = false
+			payload["daemon_upgrade_error"] = dErr.Error()
+		}
+		return writeJSON(payload)
 	}
 	fmt.Printf("Upgraded mplex to %s (%s)\n", res.LatestVersion, target)
 	if hint := updater.MacOSQuarantineHint(runtime.GOOS, target); hint != "" {
 		fmt.Println(hint)
 	}
-	notifyIfDaemonRunning(socketPath, os.Stdout)
+	upgradeOrNotifyRunningDaemon(socketPath, target, os.Stdout)
 	return nil
+}
+
+var (
+	errDaemonNotRunning     = errors.New("daemon not running")
+	errLiveUpgradeUnsupported = errors.New("running daemon predates live upgrade")
+)
+
+type liveUpgradeResult struct {
+	Upgraded    bool   `json:"upgraded"`
+	FromVersion string `json:"from_version,omitempty"`
+	ToVersion   string `json:"to_version,omitempty"`
+	BinaryPath  string `json:"binary_path,omitempty"`
+	Sessions    int    `json:"sessions"`
+}
+
+func runReloadCmd(socketPath string, args []string) error {
+	fs := flag.NewFlagSet("mplex reload", flag.ContinueOnError)
+	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	binaryPath := fs.String("binary", "", "path to mplex binary to exec into (defaults to current mplex executable)")
+	jsonOut := fs.Bool("json", false, "output reload result as JSON")
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{
+		"socket": true,
+		"binary": true,
+	})
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+
+	res, err := liveUpgradeDaemon(socketPath, *binaryPath)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSON(res)
+	}
+	from := res.FromVersion
+	if from == "" {
+		from = "unknown"
+	}
+	to := res.ToVersion
+	if to == "" {
+		to = "unknown"
+	}
+	sessWord := "sessions"
+	if res.Sessions == 1 {
+		sessWord = "session"
+	}
+	fmt.Printf("Upgraded mplex daemon live: %s -> %s (%d %s preserved)\n", from, to, res.Sessions, sessWord)
+	return nil
+}
+
+func liveUpgradeDaemon(socketPath, binaryPath string) (liveUpgradeResult, error) {
+	rc, err := client.Dial(socketPath, nil)
+	if err != nil {
+		return liveUpgradeResult{}, fmt.Errorf("%w: %v", errDaemonNotRunning, err)
+	}
+
+	helloResp, err := rc.Hello(protocol.HelloReq{Interactive: false})
+	if err != nil {
+		_ = rc.Close()
+		return liveUpgradeResult{}, fmt.Errorf("daemon handshake failed: %w", err)
+	}
+	if !helloResp.SupportsLiveUpgrade {
+		_ = rc.Close()
+		ver := helloResp.DaemonVersion
+		if ver == "" {
+			ver = "< v0.6.0"
+		}
+		return liveUpgradeResult{}, fmt.Errorf("%w (%s); restart the daemon once to enable future live upgrades", errLiveUpgradeUnsupported, ver)
+	}
+
+	targetBin := strings.TrimSpace(binaryPath)
+	if targetBin == "" {
+		exe, exeErr := os.Executable()
+		if exeErr != nil {
+			_ = rc.Close()
+			return liveUpgradeResult{}, fmt.Errorf("locate mplex executable: %w", exeErr)
+		}
+		targetBin = strings.TrimSuffix(exe, " (deleted)")
+	}
+
+	upResp, err := rc.UpgradeDaemon(targetBin)
+	if err != nil {
+		_ = rc.Close()
+		return liveUpgradeResult{}, err
+	}
+
+	// Wait for the old daemon to exec (which closes this connection via FD_CLOEXEC)
+	// before dialing the newly exec'd daemon to confirm its version.
+	select {
+	case <-rc.Done():
+	case <-time.After(2 * time.Second):
+	}
+	_ = rc.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		newRC, dialErr := client.Dial(socketPath, nil)
+		if dialErr != nil {
+			lastErr = dialErr
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		newHello, helloErr := newRC.Hello(protocol.HelloReq{Interactive: false})
+		_ = newRC.Close()
+		if helloErr != nil {
+			lastErr = helloErr
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		return liveUpgradeResult{
+			Upgraded:    true,
+			FromVersion: upResp.FromVersion,
+			ToVersion:   newHello.DaemonVersion,
+			BinaryPath:  upResp.BinaryPath,
+			Sessions:    upResp.Sessions,
+		}, nil
+	}
+	return liveUpgradeResult{}, fmt.Errorf("timed out waiting for upgraded daemon to come back: %w", lastErr)
 }
 
 func writeJSON(v any) error {
@@ -1257,7 +1455,7 @@ func maybePromptUpdateAndReexec(socketPath string) {
 	if err != nil || !pr.Upgraded || pr.TargetPath == "" {
 		return
 	}
-	notifyIfDaemonRunning(socketPath, os.Stderr)
+	upgradeOrNotifyRunningDaemon(socketPath, pr.TargetPath, os.Stderr)
 	env := append(os.Environ(), "MPLEX_SKIP_UPDATE_ONCE=1")
 	if execErr := syscall.Exec(pr.TargetPath, os.Args, env); execErr != nil {
 		fmt.Fprintf(os.Stderr, "mplex: could not relaunch upgraded binary (%v); continuing with current version.\n", execErr)
@@ -1267,11 +1465,32 @@ func maybePromptUpdateAndReexec(socketPath string) {
 	}
 }
 
-func notifyIfDaemonRunning(socketPath string, out *os.File) {
-	if rc, err := client.Dial(socketPath, nil); err == nil {
-		_ = rc.Close()
-		fmt.Fprintln(out, "Note: existing sessions continue running on the previous daemon until restarted.")
+func upgradeOrNotifyRunningDaemon(socketPath, targetBinary string, out *os.File) {
+	res, err := liveUpgradeDaemon(socketPath, targetBinary)
+	if err == nil {
+		from := res.FromVersion
+		if from == "" {
+			from = "previous"
+		}
+		to := res.ToVersion
+		if to == "" {
+			to = "new"
+		}
+		sessWord := "sessions"
+		if res.Sessions == 1 {
+			sessWord = "session"
+		}
+		fmt.Fprintf(out, "Upgraded running daemon live: %s -> %s (%d %s preserved)\n", from, to, res.Sessions, sessWord)
+		return
 	}
+	if errors.Is(err, errDaemonNotRunning) {
+		return
+	}
+	if errors.Is(err, errLiveUpgradeUnsupported) {
+		fmt.Fprintln(out, "Note: running daemon predates live upgrade; existing sessions continue until restarted.")
+		return
+	}
+	fmt.Fprintf(out, "Note: could not live-upgrade running daemon (%v); existing sessions continue on the previous daemon.\n", err)
 }
 
 func reorderFlagsBeforeDash(args []string, valueFlags map[string]bool) (reordered []string, afterDash []string) {
@@ -1561,7 +1780,8 @@ Usage:
   mplex restore [name] [flags]              Restore sessions from a workspace snapshot (--file, --force, --json)
   mplex config [--path|--init] [--json]     Inspect or initialize config.toml
   mplex completion <fish|zsh|bash>          Print shell completion script
-  mplex update [--check] [-y] [--json]      Check GitHub for a newer release and upgrade in place
+  mplex update [--check] [-y] [--json]      Check GitHub for a newer release and upgrade in place (live-upgrades daemon)
+  mplex reload [--binary path] [--json]     Live-upgrade the running daemon in place without closing sessions
 
 Flags & Environment:
   --key <spec>            Switcher trigger key (default: ctrl-\, env: MPLEX_KEY)
@@ -1585,7 +1805,8 @@ Flags & Environment:
 Switcher Keys:
   Type to fuzzy-filter    Enter: switch / create     Tab: toggle last session
   Up/Down / Ctrl+P/N      Alt+Enter / Ctrl+O: new    Ctrl+R: rename
-  Ctrl+X: kill            Ctrl+Q: detach             Esc: cancel / quit
+  Ctrl+X: delete mode     Ctrl+D / Alt+D: detach     Esc: cancel / quit
+  In delete mode: Space/Click: mark · Tab: mark+next · a: all · Enter: delete · Esc: cancel
   Alt/Shift+Up/Down / Ctrl+B/F / Mouse wheel: scroll preview pane
   Press trigger key twice to send the literal key to your session.
 `)

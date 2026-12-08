@@ -44,6 +44,8 @@ type RPCConn struct {
 	DetachedCh      chan protocol.DetachedEvent
 	ClientActionCh  chan protocol.ClientActionEvent
 	PaneStatesCh    chan protocol.PaneStatesEvent
+	ReloadingCh     chan protocol.DaemonReloadingEvent
+	reloading       atomic.Bool
 }
 
 // Dial connects to an existing daemon at socketPath.
@@ -63,6 +65,7 @@ func Dial(socketPath string, out io.Writer) (*RPCConn, error) {
 		DetachedCh:      make(chan protocol.DetachedEvent, 4),
 		ClientActionCh:  make(chan protocol.ClientActionEvent, 8),
 		PaneStatesCh:    make(chan protocol.PaneStatesEvent, 8),
+		ReloadingCh:     make(chan protocol.DaemonReloadingEvent, 1),
 	}
 	go rc.readLoop()
 	return rc, nil
@@ -111,6 +114,12 @@ func (rc *RPCConn) Close() error {
 
 func (rc *RPCConn) Done() <-chan struct{} {
 	return rc.closedChan
+}
+
+// IsReloading reports whether the daemon announced an in-place live upgrade
+// before closing this connection.
+func (rc *RPCConn) IsReloading() bool {
+	return rc.reloading.Load()
 }
 
 func (rc *RPCConn) SetSuppressOutput(suppress bool) {
@@ -266,6 +275,15 @@ func (rc *RPCConn) readLoop() {
 				case rc.PaneStatesCh <- ev:
 				default:
 				}
+			}
+
+		case protocol.MsgDaemonReloading:
+			var ev protocol.DaemonReloadingEvent
+			_ = protocol.DecodeJSON(frame.Payload, &ev)
+			rc.reloading.Store(true)
+			select {
+			case rc.ReloadingCh <- ev:
+			default:
 			}
 
 		default:
@@ -544,4 +562,13 @@ func (rc *RPCConn) CopyPaneSelection(req protocol.PaneCopyReq) (string, error) {
 		err = errors.New(resp.Error)
 	}
 	return resp.Text, err
+}
+
+func (rc *RPCConn) UpgradeDaemon(binaryPath string) (protocol.UpgradeDaemonResp, error) {
+	var resp protocol.UpgradeDaemonResp
+	err := rc.call(protocol.MsgUpgradeDaemonReq, protocol.UpgradeDaemonReq{BinaryPath: binaryPath}, protocol.MsgUpgradeDaemonResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp, err
 }

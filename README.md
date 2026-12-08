@@ -59,12 +59,15 @@ curl -sSL https://github.com/EricWF/mplex/releases/latest/download/mplex-darwin-
 ./mplex kill build
 ./mplex detach
 
-# Check GitHub Releases and upgrade in place (also prompts automatically when a new release drops)
+# Check GitHub Releases and upgrade in place (also live-upgrades the running daemon without closing sessions!)
 ./mplex update
 ./mplex update --check
+
+# Live-upgrade the running daemon in place after a manual build / go install (zero-downtime, preserves all sessions & scrollback)
+./mplex reload
 ```
 
-> **Auto-update checks:** On interactive startup, tagged release builds check GitHub Releases at most once every 24 hours (cached locally) and prompt before downloading, SHA-256-verifying, and replacing the binary. Set `MPLEX_NO_UPDATE_CHECK=1` to disable automatic checks.
+> **Live daemon upgrades & auto-update checks:** Starting with `v0.6.0`, the switcher header displays the running daemon's version (highlighting any mismatch against the CLI), and `mplex reload` (or `mplex update`) upgrades the running daemon in place via `execve` — preserving PID, child shells, PTY file descriptors, full scrollback/VT/graphics state, and transparently reconnecting attached windows (single-pane, split-pane, open switcher, and `mplex follow`). On interactive startup, tagged release builds check GitHub Releases at most once every 24 hours (cached locally) and prompt before downloading, SHA-256-verifying, and replacing the binary. Set `MPLEX_NO_UPDATE_CHECK=1` to disable automatic checks.
 
 ## Triggering the Session Switcher
 
@@ -99,8 +102,8 @@ For example, in **Ghostty** (`~/.config/ghostty/config`) or **Kitty** / **WezTer
 | `Up`/`Down` / `Ctrl+P`/`Ctrl+N` / `Ctrl+K`/`Ctrl+J` | Move selection (mouse wheel & click also work) |
 | `Alt+Up`/`Alt+Down` / `Shift+Up`/`Shift+Down` / `Ctrl+B`/`Ctrl+F` | Scroll the live preview pane through scrollback (mouse wheel over right pane also works) |
 | `Ctrl+R` | Rename selected session inline |
-| `Ctrl+X` / `Ctrl+D` | Kill selected session (with confirmation) |
-| `Ctrl+Q` / `Alt+D` | Detach cleanly (sessions keep running in background) |
+| `Ctrl+X` | Enter multi-select delete mode (`Space`/`x`/click: mark, `Tab`: mark & next, `a`: toggle all, `Enter`: confirm batch delete, `Esc`: cancel) |
+| `Ctrl+D` / `Alt+D` | Detach cleanly (sessions keep running in background) |
 | `Esc` / `Ctrl+C` | Cancel and return seamlessly to current session (or quit when opened unattached) |
 | Trigger key (2nd tap) | Send literal trigger key to current session |
 

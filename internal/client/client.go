@@ -2,12 +2,14 @@ package client
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/creack/pty"
 	"golang.org/x/term"
@@ -33,6 +35,7 @@ type Options struct {
 	ReplayLines     int
 	WindowTitle     bool   // tag outer terminal window title with [session] name
 	NamingMode      string // default session naming mode ("cwd" or "numeric")
+	ClientVersion   string // client binary version (shown if different from daemon version)
 }
 
 // RunInteractive connects to the daemon, enters raw terminal mode, and proxies
@@ -42,15 +45,15 @@ func RunInteractive(opts Options) error {
 		return fmt.Errorf("mplex interactive mode requires a TTY on stdin and stdout")
 	}
 
-	rc, err := DialOrStart(opts.SocketPath, os.Stdout)
+	outWriter := &lockedWriter{w: os.Stdout}
+	initRC, err := DialOrStart(opts.SocketPath, outWriter)
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
-	rc.SetWindowTitleEnabled(opts.WindowTitle)
+	initRC.SetWindowTitleEnabled(opts.WindowTitle)
 
 	sz := readWinSize(os.Stdin)
-	helloResp, err := rc.Hello(protocol.HelloReq{
+	helloResp, err := initRC.Hello(protocol.HelloReq{
 		Size:        sz,
 		Term:        os.Getenv("TERM"),
 		TermProgram: os.Getenv("TERM_PROGRAM"),
@@ -59,9 +62,46 @@ func RunInteractive(opts Options) error {
 		Interactive: true,
 	})
 	if err != nil {
+		_ = initRC.Close()
 		return fmt.Errorf("handshake failed: %w", err)
 	}
-	_ = helloResp
+
+	var (
+		rcMu          sync.RWMutex
+		activeRC      = initRC
+		daemonVerMu   sync.RWMutex
+		daemonVersion = helloResp.DaemonVersion
+		reconnecting  atomic.Bool
+		pendingInMu   sync.Mutex
+		pendingStdin  [][]byte
+	)
+	getRC := func() *RPCConn {
+		rcMu.RLock()
+		cur := activeRC
+		rcMu.RUnlock()
+		return cur
+	}
+	setRC := func(next *RPCConn) {
+		rcMu.Lock()
+		activeRC = next
+		rcMu.Unlock()
+	}
+	getDaemonVersion := func() string {
+		daemonVerMu.RLock()
+		v := daemonVersion
+		daemonVerMu.RUnlock()
+		return v
+	}
+	setDaemonVersion := func(v string) {
+		daemonVerMu.Lock()
+		daemonVersion = v
+		daemonVerMu.Unlock()
+	}
+	defer func() {
+		if cur := getRC(); cur != nil {
+			_ = cur.Close()
+		}
+	}()
 
 	// Save original outer terminal state and switch to raw mode.
 	stdinFd := int(os.Stdin.Fd())
@@ -72,13 +112,15 @@ func RunInteractive(opts Options) error {
 
 	var exitMessage string
 	defer func() {
-		rc.SetWindowTitleEnabled(false)
+		if cur := getRC(); cur != nil {
+			cur.SetWindowTitleEnabled(false)
+		}
 		// Always leave the outer terminal in a clean, usable native state.
 		// ResetOuterModes(true) uses ?1047l which exits alt-screen if active
 		// and is a safe no-op if already on the main screen.
-		rc.WriteStdoutRaw(vt.ResetOuterModes(true))
+		_, _ = outWriter.Write(vt.ResetOuterModes(true))
 		if opts.WindowTitle {
-			rc.WriteStdoutRaw([]byte("\x1b]0;\x07"))
+			_, _ = outWriter.Write([]byte("\x1b]0;\x07"))
 		}
 		_ = term.Restore(stdinFd, oldState)
 		if exitMessage != "" {
@@ -150,8 +192,8 @@ func RunInteractive(opts Options) error {
 					case splitResizeCh <- nsz:
 					default:
 					}
-				} else {
-					_ = rc.SendResize(nsz)
+				} else if !reconnecting.Load() {
+					_ = getRC().SendResize(nsz)
 				}
 			}
 		}
@@ -175,6 +217,12 @@ func RunInteractive(opts Options) error {
 							continue
 						}
 
+						bufferPending := func(data []byte) {
+							pendingInMu.Lock()
+							pendingStdin = append(pendingStdin, append([]byte(nil), data...))
+							pendingInMu.Unlock()
+						}
+
 						sendPlain := func(data []byte) bool {
 							if len(data) == 0 {
 								return true
@@ -184,7 +232,28 @@ func RunInteractive(opts Options) error {
 								splitInputCh <- cp
 								return true
 							}
-							if sendErr := rc.SendStdin(data); sendErr != nil {
+							curRC := getRC()
+							if reconnecting.Load() || curRC.IsReloading() {
+								bufferPending(data)
+								return true
+							}
+							if sendErr := curRC.SendStdin(data); sendErr != nil {
+								if reconnecting.Load() || curRC.IsReloading() {
+									bufferPending(data)
+									return true
+								}
+								select {
+								case <-curRC.Done():
+									if curRC.IsReloading() || reconnecting.Load() {
+										bufferPending(data)
+										return true
+									}
+								case <-time.After(15 * time.Millisecond):
+									if curRC.IsReloading() || reconnecting.Load() {
+										bufferPending(data)
+										return true
+									}
+								}
 								stdinErrCh <- sendErr
 								return false
 							}
@@ -243,7 +312,7 @@ func RunInteractive(opts Options) error {
 			return
 		}
 		if info, ok := split.focusedSessionInfo(); ok {
-			rc.UpdateWindowTitle(info.Name, info.Title)
+			getRC().UpdateWindowTitle(info.Name, info.Title)
 		}
 	}
 
@@ -252,8 +321,9 @@ func RunInteractive(opts Options) error {
 			inSplitMode.Store(false)
 			return nil
 		}
-		rc.SetSuppressOutput(false)
-		resp, err := rc.SetLayout(split.buildLayoutReq(getSize(), forceRedraw))
+		curRC := getRC()
+		curRC.SetSuppressOutput(false)
+		resp, err := curRC.SetLayout(split.buildLayoutReq(getSize(), forceRedraw))
 		if err != nil {
 			return err
 		}
@@ -269,8 +339,9 @@ func RunInteractive(opts Options) error {
 
 	attachSession := func(target string) error {
 		inSplitMode.Store(false)
-		rc.SetSuppressOutput(false)
-		resp, err := rc.Attach(protocol.AttachReq{
+		curRC := getRC()
+		curRC.SetSuppressOutput(false)
+		resp, err := curRC.Attach(protocol.AttachReq{
 			Target:      target,
 			Size:        getSize(),
 			ReplayLines: opts.ReplayLines,
@@ -308,7 +379,7 @@ func RunInteractive(opts Options) error {
 		if cwd == "" {
 			cwd = defaultNewCwd()
 		}
-		return rc.Create(protocol.CreateReq{
+		return getRC().Create(protocol.CreateReq{
 			Name:       name,
 			Cwd:        cwd,
 			Shell:      os.Getenv("SHELL"),
@@ -338,7 +409,7 @@ func RunInteractive(opts Options) error {
 		inSplitMode.Store(false)
 		drainBytes(splitInputCh)
 		drainWinSizes(splitResizeCh)
-		_, _ = rc.SetLayout(protocol.LayoutReq{OuterSize: getSize()})
+		_, _ = getRC().SetLayout(protocol.LayoutReq{OuterSize: getSize()})
 		if survivingID == "" {
 			hasSession = false
 			currentSession = protocol.SessionInfo{}
@@ -354,7 +425,7 @@ func RunInteractive(opts Options) error {
 	}
 
 	switchToLastSession := func() error {
-		sessions, err := rc.List()
+		sessions, err := getRC().List()
 		if err != nil || len(sessions) < 2 {
 			return err
 		}
@@ -426,6 +497,57 @@ func RunInteractive(opts Options) error {
 		return nil
 	}
 
+	reconnectConn := func(oldRC *RPCConn, suppressOutput bool, stopCh <-chan struct{}) (*RPCConn, string, error) {
+		if oldRC != nil {
+			select {
+			case <-oldRC.Done():
+			case <-time.After(1500 * time.Millisecond):
+			case <-stopCh:
+				return nil, "", fmt.Errorf("reconnect canceled")
+			}
+			_ = oldRC.Close()
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		var lastErr error
+		for time.Now().Before(deadline) {
+			select {
+			case <-stopCh:
+				return nil, "", fmt.Errorf("reconnect canceled")
+			default:
+			}
+			newRC, dialErr := Dial(opts.SocketPath, outWriter)
+			if dialErr != nil {
+				lastErr = dialErr
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			newRC.SetWindowTitleEnabled(opts.WindowTitle)
+			newRC.SetSuppressOutput(suppressOutput)
+			resp, helloErr := newRC.Hello(protocol.HelloReq{
+				Size:        getSize(),
+				Term:        os.Getenv("TERM"),
+				TermProgram: os.Getenv("TERM_PROGRAM"),
+				ColorTerm:   os.Getenv("COLORTERM"),
+				ReplayLines: opts.ReplayLines,
+				Interactive: true,
+			})
+			if helloErr != nil {
+				_ = newRC.Close()
+				lastErr = helloErr
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			setRC(newRC)
+			setDaemonVersion(resp.DaemonVersion)
+			return newRC, resp.DaemonVersion, nil
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("timed out reconnecting to daemon")
+		}
+		return nil, "", lastErr
+	}
+
 	type switcherOpts struct {
 		notice       string
 		allowCancel  bool
@@ -440,10 +562,11 @@ func RunInteractive(opts Options) error {
 		for {
 			inSwitcher.Store(true)
 			startStdinReader()
-			rc.SetSuppressOutput(true)
+			curRC := getRC()
+			curRC.SetSuppressOutput(true)
 			clearKittyAlt := false
 			if hasSession || split.isActive() {
-				if pResp, pErr := rc.PauseWithResp(true); pErr == nil {
+				if pResp, pErr := curRC.PauseWithResp(true); pErr == nil {
 					clearKittyAlt = pResp.HasKittyGraphics
 				}
 			}
@@ -454,7 +577,7 @@ func RunInteractive(opts Options) error {
 
 			defaultCwd := defaultNewCwd()
 
-			// Forward async daemon events (stolen/exited/forced-detach/disconnect)
+			// Forward async daemon events (stolen/exited/forced-detach/disconnect/reload)
 			// into the open switcher so the UI updates live and never freezes.
 			eventCh := make(chan switcher.ExternalEvent, 8)
 			stopForward := make(chan struct{})
@@ -462,6 +585,7 @@ func RunInteractive(opts Options) error {
 			var (
 				sessionLost        atomic.Bool
 				killedCurrent      atomic.Bool
+				reloadedInSwitcher atomic.Bool
 				lostNoticeMu       sync.Mutex
 				lostNotice         string
 				lostSplitIDs       []string
@@ -486,6 +610,7 @@ func RunInteractive(opts Options) error {
 			go func() {
 				defer close(forwardDone)
 				for {
+					fwdRC := getRC()
 					select {
 					case <-stopForward:
 						return
@@ -496,14 +621,56 @@ func RunInteractive(opts Options) error {
 						default:
 						}
 						return
-					case <-rc.Done():
+					case <-fwdRC.ReloadingCh:
+						_, newVer, rErr := reconnectConn(fwdRC, true, stopForward)
+						if rErr != nil {
+							select {
+							case <-stopForward:
+								return
+							default:
+							}
+							daemonDisconnected.Store(true)
+							select {
+							case eventCh <- switcher.ExternalEvent{Kind: switcher.EventDaemonClosed}:
+							default:
+							}
+							return
+						}
+						reloadedInSwitcher.Store(true)
+						select {
+						case eventCh <- switcher.ExternalEvent{
+							Kind:          switcher.EventRefresh,
+							DaemonVersion: newVer,
+						}:
+						default:
+						}
+					case <-fwdRC.Done():
+						if fwdRC.IsReloading() {
+							_, newVer, rErr := reconnectConn(fwdRC, true, stopForward)
+							if rErr == nil {
+								reloadedInSwitcher.Store(true)
+								select {
+								case eventCh <- switcher.ExternalEvent{
+									Kind:          switcher.EventRefresh,
+									DaemonVersion: newVer,
+								}:
+								default:
+								}
+								continue
+							}
+							select {
+							case <-stopForward:
+								return
+							default:
+							}
+						}
 						daemonDisconnected.Store(true)
 						select {
 						case eventCh <- switcher.ExternalEvent{Kind: switcher.EventDaemonClosed}:
 						default:
 						}
 						return
-					case ev := <-rc.DetachedCh:
+					case ev := <-fwdRC.DetachedCh:
 						if !isStolenDetach(ev) {
 							msg := "mplex: detached"
 							if ev.Reason != "" {
@@ -541,13 +708,13 @@ func RunInteractive(opts Options) error {
 						lostNotice = notice
 						lostNoticeMu.Unlock()
 						if opts.WindowTitle {
-							rc.WriteStdoutRaw([]byte("\x1b]0;\x07"))
+							_, _ = outWriter.Write([]byte("\x1b]0;\x07"))
 						}
 						select {
 						case eventCh <- switcher.ExternalEvent{Kind: switcher.EventSessionLost, Notice: notice}:
 						default:
 						}
-					case ev := <-rc.SessionExitedCh:
+					case ev := <-fwdRC.SessionExitedCh:
 						if wasSplit {
 							if ev.SessionID != "" && splitVis[ev.SessionID] {
 								notice := fmt.Sprintf("Session %q exited (code %d)", ev.SessionName, ev.ExitCode)
@@ -571,7 +738,7 @@ func RunInteractive(opts Options) error {
 						lostNotice = notice
 						lostNoticeMu.Unlock()
 						if opts.WindowTitle {
-							rc.WriteStdoutRaw([]byte("\x1b]0;\x07"))
+							_, _ = outWriter.Write([]byte("\x1b]0;\x07"))
 						}
 						select {
 						case eventCh <- switcher.ExternalEvent{Kind: switcher.EventSessionLost, Notice: notice}:
@@ -607,6 +774,8 @@ func RunInteractive(opts Options) error {
 				CurrentSessionID:  swCurID,
 				LastSessionID:     swLastID,
 				ExcludeSessionIDs: excludeIDs,
+				DaemonVersion:     getDaemonVersion(),
+				ClientVersion:     opts.ClientVersion,
 				TriggerLabel:      hotkeys.Switcher.Label,
 				Notice:            sopt.notice,
 				DefaultCwd:        defaultCwd,
@@ -620,13 +789,19 @@ func RunInteractive(opts Options) error {
 				ResizeCh:          switcherResizeCh,
 				RefreshCh:         switcherRefreshCh,
 				EventCh:           eventCh,
-				Out:               rc.StdoutWriter(),
+				Out:               outWriter,
 				Callbacks: switcher.Callbacks{
-					ListSessions:       rc.List,
-					GetPreview:         rc.Preview,
-					GetPreviewScrolled: rc.PreviewScrolled,
+					ListSessions: func() ([]protocol.SessionInfo, error) {
+						return getRC().List()
+					},
+					GetPreview: func(target string, rows, cols int) ([]string, bool, error) {
+						return getRC().Preview(target, rows, cols)
+					},
+					GetPreviewScrolled: func(target string, rows, cols, scrollOffset int) (protocol.PreviewResp, error) {
+						return getRC().PreviewScrolled(target, rows, cols, scrollOffset)
+					},
 					KillSession: func(target string) error {
-						_, err := rc.Kill(target, false)
+						_, err := getRC().Kill(target, false)
 						if err == nil {
 							if wasSplit && splitVis[target] {
 								lostNoticeMu.Lock()
@@ -639,17 +814,17 @@ func RunInteractive(opts Options) error {
 						return err
 					},
 					Rename: func(target, newName string) (protocol.SessionInfo, error) {
-						sess, err := rc.Rename(target, newName)
+						sess, err := getRC().Rename(target, newName)
 						if err == nil {
 							if wasSplit {
 								split.paneInfos[sess.ID] = sess
 								if sess.ID == split.focusedSessionID() {
 									currentSession = sess
-									rc.UpdateWindowTitle(sess.Name, sess.Title)
+									getRC().UpdateWindowTitle(sess.Name, sess.Title)
 								}
 							} else if hasSession && sess.ID == currentSession.ID {
 								currentSession = sess
-								rc.UpdateWindowTitle(sess.Name, sess.Title)
+								getRC().UpdateWindowTitle(sess.Name, sess.Title)
 							}
 						}
 						return sess, err
@@ -669,21 +844,21 @@ func RunInteractive(opts Options) error {
 
 			if termSigReceived.Load() {
 				inSwitcher.Store(false)
-				rc.WriteStdoutRaw([]byte("\x1b[?1049l"))
+				_, _ = outWriter.Write([]byte("\x1b[?1049l"))
 				if hasSession || split.isActive() {
-					_ = rc.Detach("", "")
+					_ = getRC().Detach("", "")
 				}
 				return true, nil
 			}
 			if res.DaemonClosed || daemonDisconnected.Load() {
 				inSwitcher.Store(false)
-				rc.WriteStdoutRaw([]byte("\x1b[?1049l"))
+				_, _ = outWriter.Write([]byte("\x1b[?1049l"))
 				exitMessage = "mplex: daemon disconnected"
 				return true, nil
 			}
 			if res.ForcedDetach {
 				inSwitcher.Store(false)
-				rc.WriteStdoutRaw([]byte("\x1b[?1049l"))
+				_, _ = outWriter.Write([]byte("\x1b[?1049l"))
 				exitMessage = res.Notice
 				if exitMessage == "" {
 					exitMessage = "mplex: detached"
@@ -697,7 +872,7 @@ func RunInteractive(opts Options) error {
 			lostNoticeMu.Unlock()
 			if fdReason != "" {
 				inSwitcher.Store(false)
-				rc.WriteStdoutRaw([]byte("\x1b[?1049l"))
+				_, _ = outWriter.Write([]byte("\x1b[?1049l"))
 				exitMessage = fdReason
 				return true, nil
 			}
@@ -770,8 +945,9 @@ func RunInteractive(opts Options) error {
 
 			switch res.Action {
 			case switcher.ActionCancel, switcher.ActionSendLiteral:
-				dropped := rc.ConsumeDroppedFlag()
-				rc.SetSuppressOutput(false)
+				curRC := getRC()
+				dropped := curRC.ConsumeDroppedFlag()
+				curRC.SetSuppressOutput(false)
 				inSwitcher.Store(false)
 
 				if split.isActive() {
@@ -790,7 +966,7 @@ func RunInteractive(opts Options) error {
 							lit = res.Literal
 						}
 						if len(lit) > 0 {
-							_ = rc.SendPaneStdin(split.focusedSessionID(), lit)
+							_ = getRC().SendPaneStdin(split.focusedSessionID(), lit)
 						}
 					}
 					return false, nil
@@ -798,7 +974,7 @@ func RunInteractive(opts Options) error {
 
 				if wasSplit && hasSession && currentSession.ID != "" {
 					// Split collapsed down to 1 surviving session while switcher was open -> attach natively.
-					_, _ = rc.SetLayout(protocol.LayoutReq{OuterSize: getSize()})
+					_, _ = getRC().SetLayout(protocol.LayoutReq{OuterSize: getSize()})
 					if err := attachSession(currentSession.ID); err != nil {
 						sopt = switcherOpts{
 							notice:       "Could not attach: " + err.Error(),
@@ -811,7 +987,33 @@ func RunInteractive(opts Options) error {
 					return false, nil
 				}
 
-				restResp, err := rc.Restore(protocol.RestoreReq{
+				if reloadedInSwitcher.Load() && hasSession && currentSession.ID != "" {
+					// The daemon live-upgraded while the switcher was open, so this fresh
+					// connection is not yet attached on the daemon; re-attach seamlessly.
+					if err := attachSession(currentSession.ID); err != nil {
+						hasSession = false
+						currentSession = protocol.SessionInfo{}
+						sopt = switcherOpts{
+							notice:       "Could not re-attach after reload: " + err.Error(),
+							allowCancel:  false,
+							preferCreate: true,
+							exitOnEsc:    true,
+						}
+						continue
+					}
+					if res.Action == switcher.ActionSendLiteral {
+						lit := sopt.openedWith
+						if len(lit) == 0 {
+							lit = res.Literal
+						}
+						if len(lit) > 0 {
+							_ = getRC().SendStdin(lit)
+						}
+					}
+					return false, nil
+				}
+
+				restResp, err := curRC.Restore(protocol.RestoreReq{
 					Size:        getSize(),
 					ReplayLines: opts.ReplayLines,
 					ForceReplay: dropped,
@@ -827,7 +1029,7 @@ func RunInteractive(opts Options) error {
 					notice := lNotice
 					if notice == "" {
 						select {
-						case ev := <-rc.DetachedCh:
+						case ev := <-curRC.DetachedCh:
 							if !isStolenDetach(ev) {
 								if ev.Reason != "" {
 									exitMessage = "mplex: " + ev.Reason
@@ -837,7 +1039,7 @@ func RunInteractive(opts Options) error {
 								return true, nil
 							}
 							notice = stolenNotice(ev, trackedSessName)
-						case ev := <-rc.SessionExitedCh:
+						case ev := <-curRC.SessionExitedCh:
 							notice = fmt.Sprintf("Session %q exited (code %d)", ev.SessionName, ev.ExitCode)
 						default:
 							notice = "Session is no longer active"
@@ -860,7 +1062,7 @@ func RunInteractive(opts Options) error {
 						lit = res.Literal
 					}
 					if len(lit) > 0 {
-						_ = rc.SendStdin(lit)
+						_ = getRC().SendStdin(lit)
 					}
 				}
 				return false, nil
@@ -958,9 +1160,9 @@ func RunInteractive(opts Options) error {
 				inSwitcher.Store(false)
 				inSplitMode.Store(false)
 				split.reset()
-				rc.WriteStdoutRaw([]byte("\x1b[?1049l"))
+				_, _ = outWriter.Write([]byte("\x1b[?1049l"))
 				if hasSession || wasSplit {
-					_ = rc.Detach("", "")
+					_ = getRC().Detach("", "")
 					exitMessage = "mplex: detached"
 				}
 				return true, nil
@@ -1000,7 +1202,7 @@ func RunInteractive(opts Options) error {
 
 		// Direct split with a named target or "-" (`mplex split api` / `mplex split -`)
 		if explicitTarget != "" {
-			sessions, err := rc.List()
+			sessions, err := getRC().List()
 			if err != nil {
 				return false, nil
 			}
@@ -1083,7 +1285,7 @@ func RunInteractive(opts Options) error {
 			inSplitMode.Store(false)
 			drainBytes(splitInputCh)
 			drainWinSizes(splitResizeCh)
-			_, _ = rc.SetLayout(protocol.LayoutReq{OuterSize: getSize()})
+			_, _ = getRC().SetLayout(protocol.LayoutReq{OuterSize: getSize()})
 			if err := attachSession(surv); err == nil {
 				return false, nil
 			}
@@ -1093,7 +1295,7 @@ func RunInteractive(opts Options) error {
 		hasSession = false
 		currentSession = protocol.SessionInfo{}
 		if opts.WindowTitle {
-			rc.WriteStdoutRaw([]byte("\x1b]0;\x07"))
+			_, _ = outWriter.Write([]byte("\x1b]0;\x07"))
 		}
 		return runSwitcher(switcherOpts{
 			notice:       notice,
@@ -1106,7 +1308,7 @@ func RunInteractive(opts Options) error {
 	// --- Initial startup behavior ---
 	switch {
 	case opts.OpenPicker:
-		sessions, err := rc.List()
+		sessions, err := getRC().List()
 		if err != nil {
 			return err
 		}
@@ -1138,7 +1340,7 @@ func RunInteractive(opts Options) error {
 		}
 
 	default:
-		sessions, err := rc.List()
+		sessions, err := getRC().List()
 		if err != nil {
 			return err
 		}
@@ -1177,22 +1379,128 @@ func RunInteractive(opts Options) error {
 	// Start reading stdin now that we are attached to an active session.
 	startStdinReader()
 
+	handleMainReload := func(oldRC *RPCConn) (bool, error) {
+		reconnecting.Store(true)
+		defer reconnecting.Store(false)
+
+		newRC, _, err := reconnectConn(oldRC, false, nil)
+		if err != nil {
+			exitMessage = "mplex: daemon disconnected during reload"
+			return true, nil
+		}
+
+		if split.isActive() {
+			if err := applySplitLayout(true); err != nil {
+				sessions, listErr := newRC.List()
+				if listErr != nil {
+					exitMessage = "mplex: daemon disconnected during reload"
+					return true, nil
+				}
+				alive := make(map[string]bool, len(sessions))
+				for _, s := range sessions {
+					alive[s.ID] = true
+				}
+				for sid := range split.visibleSessionSet() {
+					if !alive[sid] {
+						_, rem, surv := split.removeSession(sid)
+						if rem == 1 && surv != "" {
+							split.reset()
+							inSplitMode.Store(false)
+							currentSession = protocol.SessionInfo{ID: surv}
+							hasSession = true
+							break
+						} else if rem == 0 {
+							split.reset()
+							inSplitMode.Store(false)
+							hasSession = false
+							currentSession = protocol.SessionInfo{}
+							break
+						}
+					}
+				}
+				if split.isActive() {
+					_ = applySplitLayout(true)
+				} else if hasSession && currentSession.ID != "" {
+					_ = attachSession(currentSession.ID)
+				} else if len(sessions) > 0 {
+					reconnecting.Store(false)
+					return runSwitcher(switcherOpts{
+						notice:       "Sessions exited during daemon reload",
+						allowCancel:  false,
+						preferCreate: true,
+						exitOnEsc:    true,
+					})
+				} else {
+					exitMessage = "mplex: all sessions exited"
+					return true, nil
+				}
+			}
+		} else if hasSession && currentSession.ID != "" {
+			if err := attachSession(currentSession.ID); err != nil {
+				hasSession = false
+				currentSession = protocol.SessionInfo{}
+				sessions, listErr := newRC.List()
+				if listErr != nil || len(sessions) == 0 {
+					exitMessage = "mplex: session ended during daemon reload"
+					return true, nil
+				}
+				reconnecting.Store(false)
+				return runSwitcher(switcherOpts{
+					notice:       "Session ended during daemon reload",
+					allowCancel:  false,
+					preferCreate: true,
+					exitOnEsc:    true,
+				})
+			}
+		}
+
+		// Flush any keystrokes buffered during the brief reconnect window.
+		pendingInMu.Lock()
+		buffered := pendingStdin
+		pendingStdin = nil
+		pendingInMu.Unlock()
+		if split.isActive() {
+			for _, b := range buffered {
+				splitInputCh <- b
+			}
+		} else if hasSession {
+			for _, b := range buffered {
+				_ = newRC.SendStdin(b)
+			}
+		}
+		return false, nil
+	}
+
 	// --- Main event loop ---
 	for {
+		curRC := getRC()
 		select {
-		case <-rc.Done():
+		case <-curRC.ReloadingCh:
+			exitClient, err := handleMainReload(curRC)
+			if err != nil || exitClient {
+				return err
+			}
+
+		case <-curRC.Done():
+			if curRC.IsReloading() {
+				exitClient, err := handleMainReload(curRC)
+				if err != nil || exitClient {
+					return err
+				}
+				continue
+			}
 			exitMessage = "mplex: daemon disconnected"
 			return nil
 
 		case <-termSigCh:
-			_ = rc.Detach("", "")
+			_ = curRC.Detach("", "")
 			return nil
 
 		case err := <-stdinErrCh:
-			_ = rc.Detach("", "")
+			_ = curRC.Detach("", "")
 			return err
 
-		case ev := <-rc.DetachedCh:
+		case ev := <-curRC.DetachedCh:
 			if !isStolenDetach(ev) {
 				if ev.Reason != "" {
 					exitMessage = "mplex: " + ev.Reason
@@ -1219,7 +1527,7 @@ func RunInteractive(opts Options) error {
 			hasSession = false
 			currentSession = protocol.SessionInfo{}
 			if opts.WindowTitle {
-				rc.WriteStdoutRaw([]byte("\x1b]0;\x07"))
+				_, _ = outWriter.Write([]byte("\x1b]0;\x07"))
 			}
 			notice := stolenNotice(ev, prevName)
 			exitClient, err := runSwitcher(switcherOpts{
@@ -1234,7 +1542,7 @@ func RunInteractive(opts Options) error {
 
 		case chunk := <-splitInputCh:
 			if split.isActive() {
-				dirty, focusChanged := split.handleInput(rc, getSize(), chunk)
+				dirty, focusChanged := split.handleInput(curRC, getSize(), chunk)
 				if dirty {
 					_ = applySplitLayout(false)
 				} else if focusChanged {
@@ -1247,7 +1555,7 @@ func RunInteractive(opts Options) error {
 				_ = applySplitLayout(true)
 			}
 
-		case ev := <-rc.PaneStatesCh:
+		case ev := <-curRC.PaneStatesCh:
 			if split.isActive() {
 				split.updatePaneStates(ev)
 			}
@@ -1302,7 +1610,7 @@ func RunInteractive(opts Options) error {
 				}
 			}
 
-		case ev := <-rc.ClientActionCh:
+		case ev := <-curRC.ClientActionCh:
 			switch ev.Action {
 			case "last":
 				_ = switchToLastSession()
@@ -1348,13 +1656,13 @@ func RunInteractive(opts Options) error {
 				return err
 			}
 
-		case <-rc.OpenSwitcherCh:
+		case <-curRC.OpenSwitcherCh:
 			exitClient, err := runSwitcher(switcherOpts{allowCancel: true})
 			if err != nil || exitClient {
 				return err
 			}
 
-		case ev := <-rc.SwitchSessionCh:
+		case ev := <-curRC.SwitchSessionCh:
 			if ev.Target != "" {
 				if split.isActive() {
 					if pID, inSplit := split.tree.FindPaneBySession(ev.Target); inSplit {
@@ -1385,7 +1693,7 @@ func RunInteractive(opts Options) error {
 				}
 			}
 
-		case ev := <-rc.SessionExitedCh:
+		case ev := <-curRC.SessionExitedCh:
 			if split.isActive() {
 				notice := fmt.Sprintf("Session %q exited (code %d)", ev.SessionName, ev.ExitCode)
 				exitClient, err := handleSplitPaneLost(ev.SessionID, notice)
@@ -1400,13 +1708,13 @@ func RunInteractive(opts Options) error {
 			}
 			hasSession = false
 			currentSession = protocol.SessionInfo{}
-			sessions, err := rc.List()
+			sessions, err := curRC.List()
 			if err != nil || len(sessions) == 0 {
 				exitMessage = fmt.Sprintf("mplex: session %q exited (code %d)", ev.SessionName, ev.ExitCode)
 				return nil
 			}
 			if opts.WindowTitle {
-				rc.WriteStdoutRaw([]byte("\x1b]0;\x07"))
+				_, _ = outWriter.Write([]byte("\x1b]0;\x07"))
 			}
 			notice := fmt.Sprintf("Session %q exited (code %d)", ev.SessionName, ev.ExitCode)
 			exitClient, err := runSwitcher(switcherOpts{notice: notice, exitOnEsc: true})
@@ -1415,6 +1723,17 @@ func RunInteractive(opts Options) error {
 			}
 		}
 	}
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (lw *lockedWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.w.Write(p)
 }
 
 func isStolenDetach(ev protocol.DetachedEvent) bool {

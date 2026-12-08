@@ -48,8 +48,9 @@ const (
 
 // ExternalEvent carries an asynchronous daemon/client state change into the open switcher.
 type ExternalEvent struct {
-	Kind   ExternalEventKind
-	Notice string
+	Kind          ExternalEventKind
+	Notice        string
+	DaemonVersion string // optional updated daemon version (e.g. after a live daemon upgrade)
 }
 
 // Callbacks connects the switcher UI to live daemon RPCs.
@@ -67,6 +68,8 @@ type Config struct {
 	CurrentSessionID  string
 	LastSessionID     string
 	ExcludeSessionIDs map[string]bool // optional session IDs to hide (e.g. sessions already open in split panes)
+	DaemonVersion     string          // running daemon version returned by HelloResp
+	ClientVersion     string          // client binary version (shown alongside daemon version on mismatch)
 	TriggerLabel      string
 	Notice            string
 	DefaultCwd        string
@@ -89,6 +92,7 @@ type uiMode int
 
 const (
 	modeBrowse uiMode = iota
+	modeDelete
 	modeConfirmKill
 	modeRename
 )
@@ -223,8 +227,12 @@ func Run(cfg Config) Result {
 				st.cfg.CurrentSessionID = ""
 				st.cfg.AllowCancel = false
 				st.cfg.ExitOnEsc = true
-				if st.mode == modeConfirmKill && st.killTarget.ID == lostID {
-					st.mode = modeBrowse
+				delete(st.deleteMarked, lostID)
+				if st.mode == modeConfirmKill {
+					st.killTargets = st.markedTargets()
+					if len(st.killTargets) == 0 {
+						st.mode = modeBrowse
+					}
 				}
 				if ev.Notice != "" {
 					st.notice = ev.Notice
@@ -247,6 +255,9 @@ func Run(cfg Config) Result {
 				if ev.Notice != "" {
 					st.notice = ev.Notice
 				}
+				if ev.DaemonVersion != "" {
+					st.cfg.DaemonVersion = ev.DaemonVersion
+				}
 				prevID, prevIsCreate := st.selectionSnapshot()
 				st.previewCache = make(map[string]previewCacheEntry)
 				st.reloadSessions()
@@ -258,7 +269,7 @@ func Run(cfg Config) Result {
 			}
 
 		case <-tickCh:
-			if st.mode == modeBrowse && st.liveRefresh() {
+			if (st.mode == modeBrowse || st.mode == modeDelete) && st.liveRefresh() {
 				st.renderIfChanged()
 			}
 
@@ -295,7 +306,8 @@ type state struct {
 	renameTarget protocol.SessionInfo
 	renameBuf    []rune
 	renameCursor int
-	killTarget   protocol.SessionInfo
+	deleteMarked map[string]bool
+	killTargets  []protocol.SessionInfo
 	notice       string
 
 	previewScroll     int
@@ -314,6 +326,22 @@ func (st *state) reloadSessions() {
 		return
 	}
 	st.sessions = st.mergeSessions(list)
+	st.pruneDeleteMarked()
+}
+
+func (st *state) pruneDeleteMarked() {
+	if len(st.deleteMarked) == 0 {
+		return
+	}
+	alive := make(map[string]struct{}, len(st.sessions))
+	for _, s := range st.sessions {
+		alive[s.ID] = struct{}{}
+	}
+	for id := range st.deleteMarked {
+		if _, ok := alive[id]; !ok {
+			delete(st.deleteMarked, id)
+		}
+	}
 }
 
 // mergeSessions reconciles a freshly fetched session list into the switcher's
@@ -711,8 +739,12 @@ func (st *state) liveRefresh() bool {
 			merged := st.mergeSessions(list)
 			if !sessionsEqualForUI(st.sessions, merged) {
 				st.sessions = merged
+				st.pruneDeleteMarked()
 				st.rebuildEntriesPreservingOrder()
 				st.restoreSelection(prevID, prevIsCreate)
+				if st.mode == modeDelete && !st.hasSessionEntries() {
+					st.exitDeleteMode()
+				}
 				changed = true
 			} else {
 				st.sessions = merged
@@ -836,9 +868,13 @@ func (st *state) handleInput(chunk []byte) (Result, bool) {
 				}
 				continue
 			}
-			// Alt+d -> detach
+			// Alt+d -> detach (browse mode)
 			if chunk[1] == 'd' || chunk[1] == 'D' {
-				return Result{Action: ActionDetach}, true
+				chunk = chunk[2:]
+				if st.mode == modeBrowse {
+					return Result{Action: ActionDetach}, true
+				}
+				continue
 			}
 			// CSI arrows / home / end / delete
 			if chunk[1] == '[' {
@@ -854,13 +890,25 @@ func (st *state) handleInput(chunk []byte) (Result, bool) {
 			if chunk[1] == 'O' && len(chunk) >= 3 {
 				switch chunk[2] {
 				case 'A':
-					st.moveSelection(-1)
+					if st.mode == modeBrowse {
+						st.moveSelection(-1)
+					} else if st.mode == modeDelete {
+						st.moveSelectionInDelete(-1)
+					}
 				case 'B':
-					st.moveSelection(1)
+					if st.mode == modeBrowse {
+						st.moveSelection(1)
+					} else if st.mode == modeDelete {
+						st.moveSelectionInDelete(1)
+					}
 				case 'C':
-					st.moveInputCursor(1)
+					if st.mode == modeBrowse || st.mode == modeRename {
+						st.moveInputCursor(1)
+					}
 				case 'D':
-					st.moveInputCursor(-1)
+					if st.mode == modeBrowse || st.mode == modeRename {
+						st.moveInputCursor(-1)
+					}
 				}
 				chunk = chunk[3:]
 				continue
@@ -897,7 +945,20 @@ func (st *state) handleInput(chunk []byte) (Result, bool) {
 
 func (st *state) handleEsc() (Result, bool) {
 	switch st.mode {
-	case modeConfirmKill, modeRename:
+	case modeConfirmKill:
+		st.killTargets = nil
+		if st.hasSessionEntries() {
+			st.mode = modeDelete
+		} else {
+			st.exitDeleteMode()
+		}
+		st.notice = ""
+		return Result{}, false
+	case modeDelete:
+		st.exitDeleteMode()
+		st.notice = ""
+		return Result{}, false
+	case modeRename:
 		st.mode = modeBrowse
 		st.notice = ""
 		return Result{}, false
@@ -921,10 +982,35 @@ func (st *state) handleEsc() (Result, bool) {
 func (st *state) handleControlByte(b byte) (Result, bool) {
 	if st.mode == modeConfirmKill {
 		switch b {
-		case 0x03: // Ctrl+C
-			st.mode = modeBrowse
-		case '\r', '\n':
-			st.mode = modeBrowse // default No
+		case 0x03, '\r', '\n': // Ctrl+C or Enter -> default No, return to delete mode with marks kept
+			st.killTargets = nil
+			if st.hasSessionEntries() {
+				st.mode = modeDelete
+			} else {
+				st.exitDeleteMode()
+			}
+		}
+		return Result{}, false
+	}
+
+	if st.mode == modeDelete {
+		switch b {
+		case 0x03: // Ctrl+C -> exit delete mode
+			st.exitDeleteMode()
+			st.notice = ""
+		case '\r', 0x18: // Enter or Ctrl+X -> confirm deleting marked sessions
+			st.promptConfirmBatchKill()
+		case '\t': // Tab -> toggle mark on current session and move down
+			st.toggleCurrentMark()
+			st.moveSelectionInDelete(1)
+		case 0x10, 0x0b: // Ctrl+P, Ctrl+K -> up
+			st.moveSelectionInDelete(-1)
+		case 0x0e, 0x0a: // Ctrl+N, Ctrl+J -> down
+			st.moveSelectionInDelete(1)
+		case 0x02: // Ctrl+B -> page preview up
+			st.scrollPreview(5)
+		case 0x06: // Ctrl+F -> page preview down
+			st.scrollPreview(-5)
 		}
 		return Result{}, false
 	}
@@ -998,15 +1084,11 @@ func (st *state) handleControlByte(b byte) (Result, bool) {
 	case 0x0f: // Ctrl+O -> force create new session
 		return Result{Action: ActionCreate, Target: strings.TrimSpace(string(st.query))}, true
 
-	case 0x11: // Ctrl+Q -> detach client
+	case 0x04: // Ctrl+D -> detach client (avoids Ctrl+Q terminal-quit conflict)
 		return Result{Action: ActionDetach}, true
 
-	case 0x18, 0x04: // Ctrl+X / Ctrl+D -> kill selected session
-		if st.selected >= 0 && st.selected < len(st.entries) && !st.entries[st.selected].isCreate {
-			st.killTarget = st.entries[st.selected].result.Session
-			st.mode = modeConfirmKill
-			st.notice = ""
-		}
+	case 0x18: // Ctrl+X -> enter multi-select delete mode
+		st.enterDeleteMode()
 
 	case 0x12: // Ctrl+R -> rename selected session
 		if st.selected >= 0 && st.selected < len(st.entries) && !st.entries[st.selected].isCreate {
@@ -1059,24 +1141,33 @@ func (st *state) handleRune(r rune) (Result, bool) {
 	if st.mode == modeConfirmKill {
 		switch r {
 		case 'y', 'Y':
-			st.mode = modeBrowse
-			if st.cfg.Callbacks.KillSession != nil {
-				if err := st.cfg.Callbacks.KillSession(st.killTarget.ID); err != nil {
-					st.notice = "kill failed: " + err.Error()
-				} else {
-					st.notice = fmt.Sprintf("Killed session %q", st.killTarget.Name)
-					delete(st.previewCache, st.killTarget.ID)
-					if st.killTarget.ID == st.cfg.CurrentSessionID {
-						st.cfg.AllowCancel = false
-						st.cfg.ExitOnEsc = true
-						st.cfg.CurrentSessionID = ""
-					}
-					st.reloadSessions()
-					st.rebuildEntriesPreservingOrder()
-				}
-			}
+			st.commitBatchKill()
 		default:
-			st.mode = modeBrowse
+			st.killTargets = nil
+			if st.hasSessionEntries() {
+				st.mode = modeDelete
+			} else {
+				st.exitDeleteMode()
+			}
+		}
+		return Result{}, false
+	}
+
+	if st.mode == modeDelete {
+		st.notice = ""
+		switch r {
+		case ' ', 'x', 'X':
+			st.toggleCurrentMark()
+		case 'a', 'A':
+			st.toggleMarkAllVisible()
+		case 'j':
+			st.moveSelectionInDelete(1)
+		case 'k':
+			st.moveSelectionInDelete(-1)
+		case 'd', 'D':
+			st.promptConfirmBatchKill()
+		case 'q', 'Q':
+			st.exitDeleteMode()
 		}
 		return Result{}, false
 	}
@@ -1096,30 +1187,218 @@ func (st *state) handleRune(r rune) (Result, bool) {
 	return Result{}, false
 }
 
+func (st *state) hasSessionEntries() bool {
+	for _, e := range st.entries {
+		if !e.isCreate {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *state) enterDeleteMode() {
+	if !st.hasSessionEntries() {
+		return
+	}
+	st.deleteMarked = make(map[string]bool)
+	st.killTargets = nil
+	if st.selected >= 0 && st.selected < len(st.entries) && !st.entries[st.selected].isCreate {
+		st.deleteMarked[st.entries[st.selected].result.Session.ID] = true
+	} else {
+		// Cursor was on "+ New session"; focus the last real session with 0 marked.
+		for i := len(st.entries) - 1; i >= 0; i-- {
+			if !st.entries[i].isCreate {
+				st.selected = i
+				st.adjustScroll()
+				st.syncSelectionScroll()
+				break
+			}
+		}
+	}
+	st.mode = modeDelete
+	st.notice = ""
+}
+
+func (st *state) exitDeleteMode() {
+	st.mode = modeBrowse
+	st.deleteMarked = nil
+	st.killTargets = nil
+}
+
+func (st *state) toggleCurrentMark() {
+	if st.selected < 0 || st.selected >= len(st.entries) {
+		return
+	}
+	e := st.entries[st.selected]
+	if e.isCreate {
+		return
+	}
+	if st.deleteMarked == nil {
+		st.deleteMarked = make(map[string]bool)
+	}
+	id := e.result.Session.ID
+	if st.deleteMarked[id] {
+		delete(st.deleteMarked, id)
+	} else {
+		st.deleteMarked[id] = true
+	}
+}
+
+func (st *state) toggleMarkAllVisible() {
+	if st.deleteMarked == nil {
+		st.deleteMarked = make(map[string]bool)
+	}
+	total := 0
+	marked := 0
+	for _, e := range st.entries {
+		if e.isCreate {
+			continue
+		}
+		total++
+		if st.deleteMarked[e.result.Session.ID] {
+			marked++
+		}
+	}
+	if total == 0 {
+		return
+	}
+	if marked == total {
+		clear(st.deleteMarked)
+		return
+	}
+	for _, e := range st.entries {
+		if !e.isCreate {
+			st.deleteMarked[e.result.Session.ID] = true
+		}
+	}
+}
+
+func (st *state) markedTargets() []protocol.SessionInfo {
+	if len(st.deleteMarked) == 0 {
+		return nil
+	}
+	var out []protocol.SessionInfo
+	for _, e := range st.entries {
+		if !e.isCreate && st.deleteMarked[e.result.Session.ID] {
+			out = append(out, e.result.Session)
+		}
+	}
+	return out
+}
+
+func (st *state) moveSelectionInDelete(delta int) {
+	if !st.hasSessionEntries() {
+		return
+	}
+	n := len(st.entries)
+	step := 1
+	count := delta
+	if delta < 0 {
+		step = -1
+		count = -delta
+	}
+	idx := st.selected
+	if idx < 0 || idx >= n {
+		idx = 0
+	}
+	for moved := 0; moved < count; moved++ {
+		for tries := 0; tries < n; tries++ {
+			idx = (idx + step + n) % n
+			if !st.entries[idx].isCreate {
+				break
+			}
+		}
+	}
+	st.selected = idx
+	st.adjustScroll()
+	st.syncSelectionScroll()
+}
+
+func (st *state) promptConfirmBatchKill() {
+	targets := st.markedTargets()
+	if len(targets) == 0 {
+		st.notice = "Select at least one session to delete"
+		return
+	}
+	st.killTargets = targets
+	st.mode = modeConfirmKill
+	st.notice = ""
+}
+
+func (st *state) commitBatchKill() {
+	targets := st.killTargets
+	st.exitDeleteMode()
+	if st.cfg.Callbacks.KillSession == nil || len(targets) == 0 {
+		return
+	}
+
+	killed := 0
+	failed := 0
+	lastKilledName := ""
+	var lastErr error
+	for _, s := range targets {
+		if err := st.cfg.Callbacks.KillSession(s.ID); err != nil {
+			failed++
+			lastErr = err
+			continue
+		}
+		killed++
+		lastKilledName = s.Name
+		delete(st.previewCache, s.ID)
+		if s.ID == st.cfg.CurrentSessionID {
+			st.cfg.AllowCancel = false
+			st.cfg.ExitOnEsc = true
+			st.cfg.CurrentSessionID = ""
+		}
+	}
+
+	switch {
+	case failed > 0 && killed == 0:
+		st.notice = "kill failed: " + lastErr.Error()
+	case failed > 0:
+		st.notice = fmt.Sprintf("Killed %d %s (%d failed: %v)", killed, plural(killed, "session", "sessions"), failed, lastErr)
+	case killed == 1:
+		st.notice = fmt.Sprintf("Killed session %q", lastKilledName)
+	case killed > 1:
+		st.notice = fmt.Sprintf("Killed %d sessions", killed)
+	}
+
+	st.reloadSessions()
+	st.rebuildEntriesPreservingOrder()
+}
+
 func (st *state) handleCSIKey(seq string) {
 	switch seq {
 	case "A": // Up
 		if st.mode == modeBrowse {
 			st.moveSelection(-1)
+		} else if st.mode == modeDelete {
+			st.moveSelectionInDelete(-1)
 		}
 	case "B": // Down
 		if st.mode == modeBrowse {
 			st.moveSelection(1)
+		} else if st.mode == modeDelete {
+			st.moveSelectionInDelete(1)
 		}
 	case "C": // Right
-		st.moveInputCursor(1)
+		if st.mode == modeBrowse || st.mode == modeRename {
+			st.moveInputCursor(1)
+		}
 	case "D": // Left
-		st.moveInputCursor(-1)
+		if st.mode == modeBrowse || st.mode == modeRename {
+			st.moveInputCursor(-1)
+		}
 	case "H", "1~": // Home
 		if st.mode == modeRename {
 			st.renameCursor = 0
-		} else {
+		} else if st.mode == modeBrowse {
 			st.cursorPos = 0
 		}
 	case "F", "4~": // End
 		if st.mode == modeRename {
 			st.renameCursor = len(st.renameBuf)
-		} else {
+		} else if st.mode == modeBrowse {
 			st.cursorPos = len(st.query)
 		}
 	case "3~": // Delete
@@ -1136,25 +1415,29 @@ func (st *state) handleCSIKey(seq string) {
 	case "5~": // PageUp
 		if st.mode == modeBrowse {
 			st.moveSelection(-5)
+		} else if st.mode == modeDelete {
+			st.moveSelectionInDelete(-5)
 		}
 	case "6~": // PageDown
 		if st.mode == modeBrowse {
 			st.moveSelection(5)
+		} else if st.mode == modeDelete {
+			st.moveSelectionInDelete(5)
 		}
 	case "1;3A", "1;2A": // Alt+Up, Shift+Up -> scroll preview up
-		if st.mode == modeBrowse {
+		if st.mode == modeBrowse || st.mode == modeDelete {
 			st.scrollPreview(1)
 		}
 	case "1;3B", "1;2B": // Alt+Down, Shift+Down -> scroll preview down
-		if st.mode == modeBrowse {
+		if st.mode == modeBrowse || st.mode == modeDelete {
 			st.scrollPreview(-1)
 		}
 	case "5;3~", "5;2~": // Alt+PageUp, Shift+PageUp -> page preview up
-		if st.mode == modeBrowse {
+		if st.mode == modeBrowse || st.mode == modeDelete {
 			st.scrollPreview(5)
 		}
 	case "6;3~", "6;2~": // Alt+PageDown, Shift+PageDown -> page preview down
-		if st.mode == modeBrowse {
+		if st.mode == modeBrowse || st.mode == modeDelete {
 			st.scrollPreview(-5)
 		}
 	}
@@ -1172,7 +1455,7 @@ func (st *state) handleSGRMouse(chunk []byte) (consumed int, res Result, done bo
 	if end < 0 {
 		return 0, Result{}, false
 	}
-	if st.mode != modeBrowse || chunk[end-1] != 'M' {
+	if (st.mode != modeBrowse && st.mode != modeDelete) || chunk[end-1] != 'M' {
 		return end, Result{}, false
 	}
 	parts := strings.Split(string(chunk[3:end-1]), ";")
@@ -1191,12 +1474,16 @@ func (st *state) handleSGRMouse(chunk []byte) (consumed int, res Result, done bo
 	case 64: // wheel up
 		if rightW > 0 && x > leftW {
 			st.scrollPreview(3)
+		} else if st.mode == modeDelete {
+			st.moveSelectionInDelete(-1)
 		} else {
 			st.moveSelection(-1)
 		}
 	case 65: // wheel down
 		if rightW > 0 && x > leftW {
 			st.scrollPreview(-3)
+		} else if st.mode == modeDelete {
+			st.moveSelectionInDelete(1)
 		} else {
 			st.moveSelection(1)
 		}
@@ -1205,6 +1492,14 @@ func (st *state) handleSGRMouse(chunk []byte) (consumed int, res Result, done bo
 		if x <= leftW && y >= 5 && y < 5+st.listViewportHeight() {
 			idx := st.scroll + (y - 5)
 			if idx >= 0 && idx < len(st.entries) {
+				if st.mode == modeDelete {
+					if !st.entries[idx].isCreate {
+						st.selected = idx
+						st.syncSelectionScroll()
+						st.toggleCurrentMark()
+					}
+					return end, Result{}, false
+				}
 				if idx == st.selected {
 					r, d := st.confirmSelection()
 					return end, r, d
@@ -1311,11 +1606,21 @@ func (st *state) buildFrame() []byte {
 
 	// --- Row 1: Header ---
 	buf.WriteString("\x1b[1;1H")
-	header := fmt.Sprintf(" \x1b[1;36mmplex\x1b[0m \x1b[2m· %d %s\x1b[0m", len(st.sessions), plural(len(st.sessions), "session", "sessions"))
+	verBadge := ""
+	switch {
+	case st.cfg.DaemonVersion != "" && st.cfg.ClientVersion != "" && st.cfg.DaemonVersion != st.cfg.ClientVersion:
+		verBadge = fmt.Sprintf(" \x1b[2m%s\x1b[0m \x1b[33m(daemon %s)\x1b[0m", st.cfg.ClientVersion, st.cfg.DaemonVersion)
+	case st.cfg.DaemonVersion != "":
+		verBadge = fmt.Sprintf(" \x1b[2m%s\x1b[0m", st.cfg.DaemonVersion)
+	case st.cfg.ClientVersion != "":
+		verBadge = fmt.Sprintf(" \x1b[2m%s\x1b[0m \x1b[33m(older daemon)\x1b[0m", st.cfg.ClientVersion)
+	}
+	header := fmt.Sprintf(" \x1b[1;36mmplex\x1b[0m%s \x1b[2m· %d %s\x1b[0m", verBadge, len(st.sessions), plural(len(st.sessions), "session", "sessions"))
 	buf.WriteString(header)
 	if st.notice != "" {
+		headerVisW := runewidth.StringWidth(" mplex") + runewidth.StringWidth(stripSimpleVersionWidth(st.cfg.DaemonVersion, st.cfg.ClientVersion)) + 16
 		buf.WriteString("  \x1b[33m")
-		buf.WriteString(truncateVisual(st.notice, max(10, st.cols-28)))
+		buf.WriteString(truncateVisual(st.notice, max(10, st.cols-headerVisW)))
 		buf.WriteString("\x1b[0m")
 	}
 
@@ -1330,10 +1635,11 @@ func (st *state) buildFrame() []byte {
 	}
 	buf.WriteString("\x1b[0m")
 
-	// --- Row 3: Search / Rename input bar (left pane) ---
+	// --- Row 3: Search / Rename / Delete mode bar (left pane) ---
 	buf.WriteString("\x1b[3;1H")
 	var cursorRow, cursorCol int
-	if st.mode == modeRename {
+	switch st.mode {
+	case modeRename:
 		prefix := " \x1b[1;33mrename ❯\x1b[0m "
 		prefixVis := 10
 		buf.WriteString(prefix)
@@ -1345,7 +1651,16 @@ func (st *state) buildFrame() []byte {
 		if cursorCol > leftW {
 			cursorCol = leftW
 		}
-	} else {
+	case modeDelete, modeConfirmKill:
+		marked := len(st.markedTargets())
+		label := fmt.Sprintf("delete mode · %d marked", marked)
+		if q := strings.TrimSpace(string(st.query)); q != "" {
+			label = fmt.Sprintf("delete mode (%s) · %d marked", q, marked)
+		}
+		buf.WriteString(" \x1b[1;31m")
+		buf.WriteString(truncateVisual(label, max(4, leftW-2)))
+		buf.WriteString("\x1b[0m")
+	default:
 		prefix := " \x1b[1;35m❯\x1b[0m "
 		prefixVis := 3
 		buf.WriteString(prefix)
@@ -1404,8 +1719,24 @@ func (st *state) buildFrame() []byte {
 	fmt.Fprintf(&buf, "\x1b[%d;1H", st.rows)
 	switch st.mode {
 	case modeConfirmKill:
-		msg := fmt.Sprintf(" \x1b[1;33mKill session %q?\x1b[0m [y/N]", st.killTarget.Name)
-		buf.WriteString(msg)
+		var prompt string
+		if len(st.killTargets) == 1 {
+			prompt = fmt.Sprintf("Kill session %q?", st.killTargets[0].Name)
+		} else {
+			names := make([]string, 0, len(st.killTargets))
+			for _, s := range st.killTargets {
+				names = append(names, s.Name)
+			}
+			prompt = fmt.Sprintf("Kill %d sessions (%s)?", len(st.killTargets), strings.Join(names, ", "))
+		}
+		prompt = truncateVisual(prompt, max(12, st.cols-9))
+		fmt.Fprintf(&buf, " \x1b[1;31m%s\x1b[0m [y/N]", prompt)
+	case modeDelete:
+		marked := len(st.markedTargets())
+		footer := fmt.Sprintf(" Space/Click:mark · Tab:mark+next · a:all · Enter:delete (%d) · Esc:cancel", marked)
+		buf.WriteString("\x1b[2m")
+		buf.WriteString(truncateVisual(footer, st.cols-1))
+		buf.WriteString("\x1b[0m")
 	case modeRename:
 		buf.WriteString(" \x1b[2mEnter\x1b[0m save · \x1b[2mEsc\x1b[0m cancel")
 	default:
@@ -1414,11 +1745,11 @@ func (st *state) buildFrame() []byte {
 		if len(st.sessions) > 1 {
 			hints = append(hints, "Tab:last")
 		}
-		hints = append(hints, "Alt+Enter:new", "Ctrl+R:rename", "Ctrl+X:kill")
+		hints = append(hints, "Alt+Enter:new", "Ctrl+R:rename", "Ctrl+X:delete")
 		if st.cfg.CurrentSessionID != "" {
-			hints = append(hints, "Ctrl+Q:detach")
+			hints = append(hints, "Ctrl+D:detach")
 		} else {
-			hints = append(hints, "Ctrl+Q:quit")
+			hints = append(hints, "Ctrl+D:quit")
 		}
 		if st.cfg.AllowCancel {
 			hints = append(hints, "Esc:back")
@@ -1434,8 +1765,8 @@ func (st *state) buildFrame() []byte {
 		buf.WriteString("\x1b[0m")
 	}
 
-	// Position cursor cleanly inside input prompt (unless confirming kill).
-	if st.mode != modeConfirmKill {
+	// Position cursor cleanly inside input prompt (browse & rename modes only).
+	if st.mode == modeBrowse || st.mode == modeRename {
 		fmt.Fprintf(&buf, "\x1b[%d;%dH\x1b[?25h", cursorRow, cursorCol)
 	}
 	buf.WriteString("\x1b[?2026l") // end synchronized frame
@@ -1454,7 +1785,11 @@ func (st *state) renderListRow(buf *bytes.Buffer, e listEntry, selected bool, wi
 			pointer = "\x1b[1;32m▸ \x1b[0;48;5;237m"
 		}
 		buf.WriteString(pointer)
-		buf.WriteString("\x1b[32m")
+		if st.mode == modeDelete || st.mode == modeConfirmKill {
+			buf.WriteString("\x1b[2m")
+		} else {
+			buf.WriteString("\x1b[32m")
+		}
 		lbl := truncateVisual(e.createLbl, max(4, width-3))
 		buf.WriteString(lbl)
 		pad := width - 2 - runewidth.StringWidth(lbl)
@@ -1468,11 +1803,29 @@ func (st *state) renderListRow(buf *bytes.Buffer, e listEntry, selected bool, wi
 	s := e.result.Session
 	used := 0
 	if selected {
-		buf.WriteString("\x1b[1;36m▸ \x1b[0;48;5;237m")
+		if st.mode == modeDelete || st.mode == modeConfirmKill {
+			buf.WriteString("\x1b[1;31m▸ \x1b[0;48;5;237m")
+		} else {
+			buf.WriteString("\x1b[1;36m▸ \x1b[0;48;5;237m")
+		}
 	} else {
 		buf.WriteString("  ")
 	}
 	used += 2
+
+	// Multi-select checkbox in delete / confirm-kill mode
+	if st.mode == modeDelete || st.mode == modeConfirmKill {
+		if st.deleteMarked[s.ID] {
+			buf.WriteString("\x1b[1;31m[x]\x1b[0m")
+		} else {
+			buf.WriteString("\x1b[2m[ ]\x1b[0m")
+		}
+		if selected {
+			buf.WriteString("\x1b[48;5;237m")
+		}
+		buf.WriteByte(' ')
+		used += 4
+	}
 
 	// Status indicator dot
 	if s.ID == st.cfg.CurrentSessionID {
@@ -1782,6 +2135,19 @@ func plural(n int, one, many string) string {
 		return one
 	}
 	return many
+}
+
+func stripSimpleVersionWidth(daemonVer, clientVer string) string {
+	switch {
+	case daemonVer != "" && clientVer != "" && daemonVer != clientVer:
+		return fmt.Sprintf(" %s (daemon %s)", clientVer, daemonVer)
+	case daemonVer != "":
+		return " " + daemonVer
+	case clientVer != "":
+		return fmt.Sprintf(" %s (older daemon)", clientVer)
+	default:
+		return ""
+	}
 }
 
 func cfgWrite(w io.Writer, b []byte) (int, error) {
