@@ -380,13 +380,35 @@ func TestMCPEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected wait timeout payload: %+v", waitTimeout)
 	}
 
-	// 11. send_input with special keys
+	// 11. send_input with special keys and if_generation guard
+	capForGuard := h.callTool("capture_session", map[string]any{"target": "worker"})
+	if capForGuard.IsError {
+		t.Fatalf("capture_session before guarded send error: %+v", capForGuard)
+	}
+	var guardCap protocol.CaptureResp
+	if err := json.Unmarshal([]byte(capForGuard.Content[0].Text), &guardCap); err != nil {
+		t.Fatalf("unmarshal guard capture: %v", err)
+	}
+	if guardCap.Session.Generation == 0 {
+		t.Fatalf("expected non-zero session generation in MCP capture_session")
+	}
+	// Stale if_generation must fail with isError=true.
+	staleSend := h.callTool("send_input", map[string]any{
+		"target":        "worker",
+		"keys":          []string{"ctrl-c"},
+		"if_generation": guardCap.Session.Generation + 100,
+	})
+	if !staleSend.IsError {
+		t.Fatalf("expected isError=true for mismatched if_generation, got %+v", staleSend)
+	}
+	// Matching if_generation must succeed.
 	keyRes := h.callTool("send_input", map[string]any{
-		"target": "worker",
-		"keys":   []string{"ctrl-c"},
+		"target":        "worker",
+		"keys":          []string{"ctrl-c"},
+		"if_generation": guardCap.Session.Generation,
 	})
 	if keyRes.IsError {
-		t.Fatalf("send_input ctrl-c error: %+v", keyRes)
+		t.Fatalf("send_input ctrl-c with matching if_generation error: %+v", keyRes)
 	}
 
 	// 12. rename_session

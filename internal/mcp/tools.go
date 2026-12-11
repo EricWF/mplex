@@ -18,7 +18,7 @@ func (s *Server) toolDefinitions() []ToolDef {
 	return []ToolDef{
 		{
 			Name:        "list_sessions",
-			Description: "List all active mplex terminal sessions with their metadata (id, name, cwd, fg_command, attached status, scrollback lines, last_active_at).",
+			Description: "List all active mplex terminal sessions with their metadata (id, name, cwd, fg_command, attached status, scrollback lines, generation, last_active_at).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -102,6 +102,11 @@ func (s *Server) toolDefinitions() []ToolDef {
 					"enter": map[string]any{
 						"type":        "boolean",
 						"description": "Append a carriage return (Enter) after text and keys.",
+					},
+					"if_generation": map[string]any{
+						"type":        "integer",
+						"description": "Optional expected session generation from capture_session/list_sessions; refuses to write if the session changed since then.",
+						"minimum":     0,
 					},
 				},
 				"required":             []string{"target"},
@@ -323,10 +328,11 @@ func (s *Server) toolCaptureSession(rawArgs json.RawMessage) CallToolResult {
 
 func (s *Server) toolSendInput(rawArgs json.RawMessage) CallToolResult {
 	var args struct {
-		Target string   `json:"target"`
-		Text   string   `json:"text"`
-		Keys   []string `json:"keys"`
-		Enter  bool     `json:"enter"`
+		Target       string   `json:"target"`
+		Text         string   `json:"text"`
+		Keys         []string `json:"keys"`
+		Enter        bool     `json:"enter"`
+		IfGeneration *uint64  `json:"if_generation"`
 	}
 	if err := decodeParams(rawArgs, &args); err != nil {
 		return toolError(fmt.Sprintf("invalid arguments: %v", err))
@@ -359,7 +365,12 @@ func (s *Server) toolSendInput(rawArgs json.RawMessage) CallToolResult {
 	}
 	defer rc.Close()
 
-	resp, err := rc.SendToSession(args.Target, payload.Bytes())
+	var resp protocol.SendResp
+	if args.IfGeneration != nil {
+		resp, err = rc.SendToSessionIfGeneration(args.Target, payload.Bytes(), *args.IfGeneration)
+	} else {
+		resp, err = rc.SendToSession(args.Target, payload.Bytes())
+	}
 	if err != nil {
 		return toolError(err.Error())
 	}

@@ -492,6 +492,7 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			ClientID:            c.id,
 			DaemonVersion:       d.Version,
 			SupportsLiveUpgrade: true,
+			SupportsGuardedSend: true,
 		})
 
 	case protocol.MsgListReq:
@@ -758,10 +759,14 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			InAltScreen: inAlt,
 		})
 
-	case protocol.MsgSendReq:
+	case protocol.MsgSendReq, protocol.MsgSendGuardedReq:
 		var req protocol.SendReq
 		if err := protocol.DecodeJSON(frame.Payload, &req); err != nil {
 			c.enqueueJSON(protocol.MsgSendResp, protocol.SendResp{Error: err.Error()})
+			return
+		}
+		if frame.Type == protocol.MsgSendGuardedReq && req.IfGeneration == nil {
+			c.enqueueJSON(protocol.MsgSendResp, protocol.SendResp{Error: "guarded send requires if_generation"})
 			return
 		}
 		sess := d.findSession(req.Target)
@@ -771,12 +776,16 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			})
 			return
 		}
-		if err := sess.WriteInput(req.Data); err != nil {
-			c.enqueueJSON(protocol.MsgSendResp, protocol.SendResp{Error: err.Error()})
+		info, err := sess.SendInput(req.Data, req.IfGeneration)
+		if err != nil {
+			c.enqueueJSON(protocol.MsgSendResp, protocol.SendResp{
+				Session: info,
+				Error:   err.Error(),
+			})
 			return
 		}
 		c.enqueueJSON(protocol.MsgSendResp, protocol.SendResp{
-			Session: sess.Info(),
+			Session: info,
 			Bytes:   len(req.Data),
 		})
 

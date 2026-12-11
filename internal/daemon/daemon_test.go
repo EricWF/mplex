@@ -7,10 +7,12 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -935,4 +937,283 @@ exec cat
 	})
 
 	_, _ = cli.Kill("", true)
+}
+
+func TestSessionGenerationAndGuardedSend(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-gen-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+
+	d := daemon.New(sock)
+	d.Version = "v0.6.1-test"
+	go func() {
+		_ = d.Start()
+	}()
+	defer d.Close()
+
+	var cli *client.RPCConn
+	waitFor(t, 2*time.Second, "daemon socket", func() bool {
+		c, err := client.Dial(sock, nil)
+		if err != nil {
+			return false
+		}
+		cli = c
+		return true
+	})
+	defer cli.Close()
+
+	// Create a session whose child writes a readiness marker, disables echo,
+	// and reads lines writing them to a file without printing anything, so we
+	// can verify generation bumps on input independently of output AND verify
+	// rejected guarded sends write zero bytes!
+	recvFile := filepath.Join(sockDir, "received.txt")
+	triggerFile := filepath.Join(sockDir, "emit.trigger")
+	script := fmt.Sprintf(`
+stty -echo
+printf 'READY_GEN\n'
+while IFS= read -r line; do
+  if [ "$line" = "EMIT_INVISIBLE" ]; then
+    printf '\033[0m'
+  elif [ "$line" = "EMIT_BYTE" ]; then
+    printf 'Z'
+  else
+    printf '%%s\n' "$line" >> %q
+    touch %q
+  fi
+done
+`, recvFile, triggerFile)
+
+	sess, err := cli.Create(protocol.CreateReq{
+		Name: "guarded",
+		Cmd:  []string{"/bin/sh", "-c", script},
+		Size: protocol.WinSize{Rows: 12, Cols: 60},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	var capResp protocol.CaptureResp
+	waitFor(t, 3*time.Second, "READY_GEN output", func() bool {
+		r, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+		if err != nil {
+			return false
+		}
+		capResp = r
+		return strings.Contains(r.Text, "READY_GEN")
+	})
+
+	gen0 := capResp.Session.Generation
+	if gen0 == 0 {
+		t.Fatalf("expected non-zero generation after READY_GEN output, got 0")
+	}
+
+	// list --json equivalent reports the exact same generation.
+	list, err := cli.List()
+	if err != nil || len(list) != 1 || list[0].Generation != gen0 {
+		t.Fatalf("list generation = %+v (err=%v), want %d", list, err, gen0)
+	}
+
+	// 1. Stale/wrong generation MUST be refused without writing anything.
+	if _, err := cli.SendToSessionIfGeneration(sess.ID, []byte("WRONG_GEN\n"), gen0+99); err == nil {
+		t.Fatalf("expected error for mismatched generation %d (current %d)", gen0+99, gen0)
+	}
+	if _, err := cli.SendToSessionIfGeneration(sess.ID, []byte("WRONG_ZERO\n"), 0); err == nil {
+		t.Fatalf("expected error for stale generation 0 (current %d)", gen0)
+	}
+	// Generation must NOT have moved after refused sends.
+	capAfterRefuse, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+	if err != nil {
+		t.Fatalf("capture after refuse: %v", err)
+	}
+	if capAfterRefuse.Session.Generation != gen0 {
+		t.Fatalf("generation moved after refused send: got %d, want %d", capAfterRefuse.Session.Generation, gen0)
+	}
+
+	// 2. Matching generation succeeds, increments generation IMMEDIATELY (even with stty -echo / zero output),
+	// and writes the bytes to the PTY.
+	sendResp, err := cli.SendToSessionIfGeneration(sess.ID, []byte("FIRST_OK\n"), gen0)
+	if err != nil {
+		t.Fatalf("guarded send with matching gen %d failed: %v", gen0, err)
+	}
+	if sendResp.Bytes != len("FIRST_OK\n") {
+		t.Fatalf("sendResp.Bytes = %d, want %d", sendResp.Bytes, len("FIRST_OK\n"))
+	}
+	if sendResp.Session.Generation <= gen0 {
+		t.Fatalf("generation did not increase on input: before=%d after=%d", gen0, sendResp.Session.Generation)
+	}
+
+	waitFor(t, 2*time.Second, "FIRST_OK received by child", func() bool {
+		b, err := os.ReadFile(recvFile)
+		return err == nil && strings.Contains(string(b), "FIRST_OK")
+	})
+
+	// 3. Reusing old gen0 MUST fail now.
+	if _, err := cli.SendToSessionIfGeneration(sess.ID, []byte("STALE_RETRY\n"), gen0); err == nil {
+		t.Fatalf("expected stale generation %d to be refused", gen0)
+	}
+
+	// 4. Even invisible output bytes (e.g. CSI 0 m) and single bytes bump generation!
+	genBeforeInvis := sendResp.Session.Generation
+	if _, err := cli.SendToSessionIfGeneration(sess.ID, []byte("EMIT_INVISIBLE\n"), genBeforeInvis); err != nil {
+		t.Fatalf("send EMIT_INVISIBLE: %v", err)
+	}
+	// After input bump (genBeforeInvis+1), child emits "\x1b[0m" which bumps generation again!
+	waitFor(t, 2*time.Second, "generation bump from invisible output bytes", func() bool {
+		r, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+		return err == nil && r.Session.Generation >= genBeforeInvis+2
+	})
+
+	capBeforeSingle, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+	if err != nil {
+		t.Fatalf("capture before single byte: %v", err)
+	}
+	genBeforeSingle := capBeforeSingle.Session.Generation
+	if _, err := cli.SendToSessionIfGeneration(sess.ID, []byte("EMIT_BYTE\n"), genBeforeSingle); err != nil {
+		t.Fatalf("send EMIT_BYTE: %v", err)
+	}
+	waitFor(t, 2*time.Second, "generation bump from single output byte", func() bool {
+		r, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+		return err == nil && strings.Contains(r.Text, "Z") && r.Session.Generation >= genBeforeSingle+2
+	})
+
+	// 5. Concurrent guarded sends with the SAME expected generation:
+	// strictly ONE must succeed under the session lock, and all others must fail and write nothing!
+	capRace, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+	if err != nil {
+		t.Fatalf("capture before race: %v", err)
+	}
+	raceGen := capRace.Session.Generation
+	const workers = 16
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		startCh   = make(chan struct{})
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c, dialErr := client.Dial(sock, nil)
+			if dialErr != nil {
+				t.Errorf("dial worker %d: %v", idx, dialErr)
+				return
+			}
+			defer c.Close()
+			// Pre-perform Hello so all goroutines race directly on the daemon send lock!
+			if _, hErr := c.Hello(protocol.HelloReq{Interactive: false}); hErr != nil {
+				t.Errorf("hello worker %d: %v", idx, hErr)
+				return
+			}
+			<-startCh
+			payload := fmt.Sprintf("RACE_WINNER_%d\n", idx)
+			if _, sErr := c.SendToSessionIfGeneration(sess.ID, []byte(payload), raceGen); sErr == nil {
+				succeeded.Add(1)
+			}
+		}(i)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(startCh)
+	wg.Wait()
+
+	if got := succeeded.Load(); got != 1 {
+		t.Fatalf("concurrent guarded sends: %d succeeded, want exactly 1", got)
+	}
+
+	// Verify file contents: FIRST_OK + exactly one RACE_WINNER_*, and ZERO rejected payloads!
+	waitFor(t, 2*time.Second, "race winner flushed to file", func() bool {
+		b, err := os.ReadFile(recvFile)
+		return err == nil && strings.Contains(string(b), "RACE_WINNER_")
+	})
+	time.Sleep(100 * time.Millisecond)
+	gotBytes, err := os.ReadFile(recvFile)
+	if err != nil {
+		t.Fatalf("read recvFile: %v", err)
+	}
+	gotLines := strings.Split(strings.TrimSpace(string(gotBytes)), "\n")
+	if len(gotLines) != 2 || gotLines[0] != "FIRST_OK" || !strings.HasPrefix(gotLines[1], "RACE_WINNER_") {
+		t.Fatalf("unexpected received lines (rejected sends leaked?): %q", gotLines)
+	}
+
+	_, _ = cli.Kill("", true)
+}
+
+func TestGuardedSendRefusedByOlderDaemon(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-oldd-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "old.sock")
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var sendFramesReceived atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					frame, err := protocol.ReadFrame(c)
+					if err != nil {
+						return
+					}
+					switch frame.Type {
+					case protocol.MsgHello:
+						// Emulate v0.6.0 daemon: has SupportsLiveUpgrade, lacks SupportsGuardedSend.
+						_ = protocol.WriteJSON(c, protocol.MsgHelloResp, protocol.HelloResp{
+							ClientID:            "c1",
+							DaemonVersion:       "v0.6.0",
+							SupportsLiveUpgrade: true,
+						})
+					case protocol.MsgSendReq:
+						sendFramesReceived.Add(1)
+						var req protocol.SendReq
+						_ = protocol.DecodeJSON(frame.Payload, &req)
+						_ = protocol.WriteJSON(c, protocol.MsgSendResp, protocol.SendResp{
+							Session: protocol.SessionInfo{ID: "s1", Name: req.Target},
+							Bytes:   len(req.Data),
+						})
+					case protocol.MsgSendGuardedReq:
+						sendFramesReceived.Add(1)
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	rc, err := client.Dial(sock, nil)
+	if err != nil {
+		t.Fatalf("dial old daemon: %v", err)
+	}
+	defer rc.Close()
+
+	// Guarded send MUST be refused immediately without sending any send frame.
+	if _, err := rc.SendToSessionIfGeneration("main", []byte("should-not-write"), 0); err == nil {
+		t.Fatalf("expected older daemon to refuse guarded send, got nil error")
+	} else if !strings.Contains(err.Error(), "--if-generation") {
+		t.Fatalf("unexpected error from older daemon refusal: %v", err)
+	}
+	if got := sendFramesReceived.Load(); got != 0 {
+		t.Fatalf("client sent %d send frames to older daemon; must send 0", got)
+	}
+
+	// Plain unguarded send MUST still succeed against the older daemon.
+	resp, err := rc.SendToSession("main", []byte("ok"))
+	if err != nil || resp.Bytes != 2 {
+		t.Fatalf("plain SendToSession against older daemon failed: resp=%+v err=%v", resp, err)
+	}
+	if got := sendFramesReceived.Load(); got != 1 {
+		t.Fatalf("expected 1 plain send frame, got %d", got)
+	}
 }

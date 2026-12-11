@@ -211,6 +211,7 @@ complete -c mplex -n '__mplex_using_command capture read logs' -a '(__mplex_sess
 complete -c mplex -n '__mplex_using_command send write' -l enter -d 'Append Enter after input'
 complete -c mplex -n '__mplex_using_command send write' -l key -r -a 'enter tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-z ctrl-l' -d 'Special key to send'
 complete -c mplex -n '__mplex_using_command send write' -l stdin -d 'Read raw input from stdin'
+complete -c mplex -n '__mplex_using_command send write' -l if-generation -r -d 'Only send if session generation equals N'
 complete -c mplex -n '__mplex_using_command send write' -l json -d 'Output result as JSON'
 complete -c mplex -n '__mplex_using_command send write' -l socket -r -F -d 'Daemon Unix socket path'
 complete -c mplex -n '__mplex_using_command send write' -a '(__mplex_sessions)'
@@ -473,6 +474,7 @@ _mplex() {
                         '--enter[Append Enter after input]' \
                         '*--key=[Special key to send]:key:(enter tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-z ctrl-l)' \
                         '--stdin[Read raw input from stdin]' \
+                        '--if-generation=[Only send if session generation equals N]:generation:' \
                         '--json[Output result as JSON]' \
                         '--socket=[Daemon Unix socket path]:socket file:_files' \
                         '1:session:_mplex_sessions' \
@@ -709,7 +711,7 @@ _mplex_completions() {
             complete_sessions=1
             ;;
         send|write)
-            flags="--enter --key --stdin --json --socket"
+            flags="--enter --key --stdin --if-generation --json --socket"
             complete_sessions=1
             ;;
         follow)

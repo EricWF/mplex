@@ -481,10 +481,12 @@ func (p *parser) feed(data []byte, h parserHandler) {
 			}
 
 		case stateOscString:
-			if b == 0x07 || b == 0x9C { // BEL or 8-bit ST terminates OSC
+			// In UTF-8 mode, do not treat raw 0x9C as 8-bit ST because 0x9C is a
+			// valid UTF-8 continuation byte (e.g. U+2733 '✳' is E2 9C B3).
+			if b == 0x07 { // BEL terminates OSC (7-bit ST ESC \ handled above)
 				p.finishOsc(h)
 				p.state = stateGround
-			} else if !p.oscOverflow && (b >= 0x20 || b == '\t') {
+			} else if !p.oscOverflow && ((b >= 0x20 && b != 0x7F) || b == '\t') {
 				limit := maxOscBytes
 				if len(p.oscBuf) >= maxOscBytes && isLargeImageOSC(p.oscBuf) {
 					limit = maxImagePayloadBytes
@@ -516,8 +518,6 @@ func (p *parser) feed(data []byte, h parserHandler) {
 				p.state = stateDcsParam
 			case b >= 0x40 && b <= 0x7E:
 				p.enterDcsPassthrough(b)
-			case b == 0x9C:
-				p.state = stateGround
 			}
 
 		case stateDcsParam:
@@ -535,8 +535,6 @@ func (p *parser) feed(data []byte, h parserHandler) {
 				p.state = stateDcsIgnore
 			case b >= 0x40 && b <= 0x7E:
 				p.enterDcsPassthrough(b)
-			case b == 0x9C:
-				p.state = stateGround
 			}
 
 		case stateDcsIntermediate:
@@ -547,15 +545,10 @@ func (p *parser) feed(data []byte, h parserHandler) {
 				p.state = stateDcsIgnore
 			case b >= 0x40 && b <= 0x7E:
 				p.enterDcsPassthrough(b)
-			case b == 0x9C:
-				p.state = stateGround
 			}
 
 		case stateDcsPassthrough:
-			if b == 0x9C {
-				p.finishDcs(h)
-				p.state = stateGround
-			} else if p.dcsCapture && !p.dcsOverflow {
+			if p.dcsCapture && !p.dcsOverflow {
 				if (b >= 0x20 && b <= 0x7E) || b == '\r' || b == '\n' || b == '\t' {
 					if len(p.dcsBuf) < maxImagePayloadBytes {
 						p.dcsBuf = append(p.dcsBuf, b)
@@ -567,10 +560,7 @@ func (p *parser) feed(data []byte, h parserHandler) {
 			}
 
 		case stateApcString:
-			if b == 0x9C {
-				p.finishApc(h)
-				p.state = stateGround
-			} else if !p.apcIgnore && !p.apcOverflow {
+			if !p.apcIgnore && !p.apcOverflow {
 				if len(p.apcBuf) == 0 {
 					if b != 'G' {
 						p.apcIgnore = true
@@ -588,10 +578,7 @@ func (p *parser) feed(data []byte, h parserHandler) {
 			}
 
 		case stateDcsIgnore, stateSosPmString:
-			// Ignore bytes until ST (ESC \ handled above) or 8-bit ST (0x9C).
-			if b == 0x9C {
-				p.state = stateGround
-			}
+			// Ignore bytes until 7-bit ST (ESC \ handled above) or CAN/SUB.
 		}
 	}
 }

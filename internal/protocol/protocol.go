@@ -63,6 +63,7 @@ const (
 	MsgDaemonReloading     byte = 50
 	MsgUpgradeDaemonReq    byte = 51
 	MsgUpgradeDaemonResp   byte = 52
+	MsgSendGuardedReq      byte = 53
 )
 
 // MaxFrameSize guards against malformed frames (64 MiB allows huge scrollback replays).
@@ -215,6 +216,7 @@ type SessionInfo struct {
 	CreatedAt    time.Time `json:"created_at"`
 	LastActiveAt time.Time `json:"last_active_at"`
 	Scrollback   int       `json:"scrollback_lines"`
+	Generation   uint64    `json:"generation"`
 	UnreadOutput bool      `json:"unread_output,omitempty"`
 	HasBell      bool      `json:"has_bell,omitempty"`
 }
@@ -233,6 +235,7 @@ type HelloResp struct {
 	ClientID            string `json:"client_id"`
 	DaemonVersion       string `json:"daemon_version,omitempty"`
 	SupportsLiveUpgrade bool   `json:"supports_live_upgrade,omitempty"`
+	SupportsGuardedSend bool   `json:"supports_guarded_send,omitempty"`
 	Error               string `json:"error,omitempty"`
 }
 
@@ -388,8 +391,9 @@ type CaptureResp struct {
 }
 
 type SendReq struct {
-	Target string `json:"target"`
-	Data   []byte `json:"data"`
+	Target       string  `json:"target"`
+	Data         []byte  `json:"data"`
+	IfGeneration *uint64 `json:"if_generation,omitempty"`
 }
 
 type SendResp struct {

@@ -29,6 +29,10 @@ type RPCConn struct {
 	closedChan chan struct{}
 	closeOnce  sync.Once
 
+	helloMu   sync.Mutex
+	helloDone bool
+	helloResp protocol.HelloResp
+
 	// Async handlers for interactive clients
 	outMu                  sync.Mutex
 	outWriter              io.Writer
@@ -389,6 +393,12 @@ func (rc *RPCConn) Hello(req protocol.HelloReq) (protocol.HelloResp, error) {
 	if err == nil && resp.Error != "" {
 		err = errors.New(resp.Error)
 	}
+	if err == nil {
+		rc.helloMu.Lock()
+		rc.helloDone = true
+		rc.helloResp = resp
+		rc.helloMu.Unlock()
+	}
 	return resp, err
 }
 
@@ -519,9 +529,52 @@ func (rc *RPCConn) Capture(req protocol.CaptureReq) (protocol.CaptureResp, error
 	return resp, err
 }
 
+// ErrGuardedSendUnsupported is returned when a client requests a generation-guarded
+// send against an older daemon that does not support --if-generation.
+var ErrGuardedSendUnsupported = errors.New("running daemon does not support --if-generation")
+
+func (rc *RPCConn) ensureGuardedSendSupported() error {
+	rc.helloMu.Lock()
+	done := rc.helloDone
+	resp := rc.helloResp
+	rc.helloMu.Unlock()
+
+	if !done {
+		var err error
+		resp, err = rc.Hello(protocol.HelloReq{Interactive: false})
+		if err != nil {
+			return fmt.Errorf("daemon handshake failed: %w", err)
+		}
+	}
+	if !resp.SupportsGuardedSend {
+		ver := resp.DaemonVersion
+		if ver == "" {
+			ver = "older version"
+		}
+		return fmt.Errorf("%w (%s); run 'mplex reload' or restart the daemon", ErrGuardedSendUnsupported, ver)
+	}
+	return nil
+}
+
 func (rc *RPCConn) SendToSession(target string, data []byte) (protocol.SendResp, error) {
 	var resp protocol.SendResp
 	err := rc.call(protocol.MsgSendReq, protocol.SendReq{Target: target, Data: data}, protocol.MsgSendResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp, err
+}
+
+func (rc *RPCConn) SendToSessionIfGeneration(target string, data []byte, gen uint64) (protocol.SendResp, error) {
+	if err := rc.ensureGuardedSendSupported(); err != nil {
+		return protocol.SendResp{}, err
+	}
+	var resp protocol.SendResp
+	err := rc.call(protocol.MsgSendGuardedReq, protocol.SendReq{
+		Target:       target,
+		Data:         data,
+		IfGeneration: &gen,
+	}, protocol.MsgSendResp, &resp)
 	if err == nil && resp.Error != "" {
 		err = errors.New(resp.Error)
 	}

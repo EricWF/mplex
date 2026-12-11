@@ -391,3 +391,126 @@ func TestRenderPreviewScrolled(t *testing.T) {
 		t.Fatalf("alt screen lines = %v", lines)
 	}
 }
+
+func TestNonASCIIWindowTitleDoesNotSpillOntoScreen(t *testing.T) {
+	// Exact repro from bug report: U+2733 '✳' encodes as E2 9C B3 in UTF-8,
+	// whose second byte 0x9C must NOT be treated as an 8-bit ST terminator.
+	t.Run("repro_printf_asterisk_X", func(t *testing.T) {
+		term := New(10, 40, 100)
+		term.Write([]byte("\x1b]0;✳ X\x07"))
+
+		if term.Title != "✳ X" || term.IconTitle != "✳ X" {
+			t.Fatalf("title = %q / icon = %q, want %q", term.Title, term.IconTitle, "✳ X")
+		}
+		if term.BellCount != 0 {
+			t.Fatalf("BellCount = %d, want 0 (BEL terminated OSC)", term.BellCount)
+		}
+		if got := lineText(term.Main.Lines[0]); got != "" {
+			t.Fatalf("non-ASCII title spilled onto screen: %q", got)
+		}
+		if term.Main.CursorRow != 0 || term.Main.CursorCol != 0 {
+			t.Fatalf("cursor moved to (%d,%d), want (0,0)", term.Main.CursorRow, term.Main.CursorCol)
+		}
+	})
+
+	// Claude Code sets OSC 0 to "✳ Claude Code" while cursor sits inside the prompt box.
+	t.Run("claude_code_prompt_stays_clean", func(t *testing.T) {
+		term := New(10, 40, 100)
+		term.Write([]byte("❯ "))
+		rowBefore, colBefore := term.Main.CursorRow, term.Main.CursorCol
+
+		// Feed byte-by-byte to stress streaming boundaries (including right at 0x9C).
+		osc := "\x1b]0;✳ Claude Code\x07"
+		for i := 0; i < len(osc); i++ {
+			term.Write([]byte{osc[i]})
+		}
+
+		if term.Title != "✳ Claude Code" {
+			t.Fatalf("Title = %q, want %q", term.Title, "✳ Claude Code")
+		}
+		if term.BellCount != 0 {
+			t.Fatalf("BellCount = %d, want 0", term.BellCount)
+		}
+		if got := lineText(term.Main.Lines[0]); got != "❯" {
+			t.Fatalf("prompt box corrupted: got %q, want %q", got, "❯")
+		}
+		if term.Main.CursorRow != rowBefore || term.Main.CursorCol != colBefore {
+			t.Fatalf("cursor moved from (%d,%d) to (%d,%d)", rowBefore, colBefore, term.Main.CursorRow, term.Main.CursorCol)
+		}
+
+		// Replay into a fresh outer terminal must also preserve UTF-8 title without spillover!
+		termB := New(10, 40, 100)
+		termB.Write(term.BuildReplay(100))
+		if termB.Title != "✳ Claude Code" {
+			t.Fatalf("replayed Title = %q, want %q", termB.Title, "✳ Claude Code")
+		}
+		assertTerminalScreenEq(t, "claude-replay", term.Main, termB.Main)
+	})
+
+	// Test diverse UTF-8 characters containing 0x9C (2-byte, 3-byte, 4-byte) with BEL and ST.
+	t.Run("various_utf8_titles_with_0x9c", func(t *testing.T) {
+		titles := []string{
+			"✳ Claude Code",
+			"✓ build passed",
+			"✅ 日本語 东",
+			"ל ќ 💜 🚀",
+			"a;b;✳;c",
+		}
+		for _, want := range titles {
+			for _, tc := range []struct {
+				code string
+				term string
+			}{
+				{"0", "\x07"},
+				{"2", "\x07"},
+				{"0", "\x1b\\"},
+				{"2", "\x1b\\"},
+			} {
+				term := New(6, 40, 100)
+				term.Write([]byte("\x1b]" + tc.code + ";" + want + tc.term))
+				if term.Title != want {
+					t.Fatalf("OSC %s %q: Title = %q, want %q", tc.code, want, term.Title, want)
+				}
+				if got := lineText(term.Main.Lines[0]); got != "" {
+					t.Fatalf("OSC %s %q spilled onto screen: %q", tc.code, want, got)
+				}
+				if term.BellCount != 0 {
+					t.Fatalf("OSC %s %q incremented BellCount to %d", tc.code, want, term.BellCount)
+				}
+			}
+		}
+		// OSC 1 sets IconTitle without touching Title or spilling onto screen.
+		term := New(6, 40, 100)
+		term.Write([]byte("\x1b]1;✳ icon\x07"))
+		if term.IconTitle != "✳ icon" || term.Title != "" || lineText(term.Main.Lines[0]) != "" {
+			t.Fatalf("OSC 1 unexpected state: title=%q icon=%q line=%q", term.Title, term.IconTitle, lineText(term.Main.Lines[0]))
+		}
+	})
+
+	// Invalid UTF-8 bytes inside a title must be decoded with replacement runes, never spill.
+	t.Run("invalid_utf8_title_replaced_cleanly", func(t *testing.T) {
+		term := New(6, 40, 100)
+		term.Write([]byte("\x1b]0;bad\xff\x9cok\x07"))
+		if term.Title != "bad\ufffd\ufffdok" {
+			t.Fatalf("Title = %q, want %q", term.Title, "bad\ufffd\ufffdok")
+		}
+		if got := lineText(term.Main.Lines[0]); got != "" {
+			t.Fatalf("invalid UTF-8 title spilled onto screen: %q", got)
+		}
+	})
+
+	// DCS, APC, SOS, and PM strings containing UTF-8 with 0x9C must also not spill onto screen.
+	t.Run("other_string_states_ignore_0x9c", func(t *testing.T) {
+		term := New(6, 40, 100)
+		term.Write([]byte(
+			"\x1bPtmux;\x1b]0;✳ hidden\x07\x1b\\" +
+				"\x1bX✳ sos-hidden\x1b\\" +
+				"\x1b^✳ pm-hidden\x1b\\" +
+				"\x1b_custom✳apc-hidden\x1b\\" +
+				"VISIBLE",
+		))
+		if got := lineText(term.Main.Lines[0]); got != "VISIBLE" {
+			t.Fatalf("string state containing 0x9C leaked onto screen: %q", got)
+		}
+	})
+}

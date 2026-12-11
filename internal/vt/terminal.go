@@ -1546,12 +1546,13 @@ func (t *Terminal) oscDispatch(data []byte) {
 
 	switch code {
 	case 0: // Window + Icon title
-		t.Title = rest
-		t.IconTitle = rest
+		title := decodeUTF8Title(rest)
+		t.Title = title
+		t.IconTitle = title
 	case 1: // Icon title
-		t.IconTitle = rest
+		t.IconTitle = decodeUTF8Title(rest)
 	case 2: // Window title
-		t.Title = rest
+		t.Title = decodeUTF8Title(rest)
 	case 7: // Current working directory (file://host/path)
 		if u, err := url.Parse(rest); err == nil && u.Scheme == "file" && u.Path != "" {
 			if decoded, err := url.PathUnescape(u.Path); err == nil {
@@ -1592,6 +1593,20 @@ func (t *Terminal) oscDispatch(data []byte) {
 	case 1337: // iTerm2 proprietary sequences (File=, MultipartFile=, FilePart=, FileEnd, ReportCellSize)
 		t.handleOSC1337(rest)
 	}
+}
+
+func decodeUTF8Title(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		b.WriteRune(r)
+		i += sz
+	}
+	return b.String()
 }
 
 func clamp(v, lo, hi int) int {

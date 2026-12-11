@@ -31,6 +31,7 @@ type SessionSnapshot struct {
 	CreatedAt    time.Time
 	InitialCwd   string
 	Size         protocol.WinSize
+	Generation   uint64
 	LastSeenGen  uint64
 	LastSeenBell uint64
 	LastActiveAt time.Time
@@ -52,9 +53,11 @@ type Session struct {
 	initialCwd string
 
 	mu              sync.Mutex
+	ptmxWriteMu     sync.Mutex
 	name            string
 	vt              *vt.Terminal
 	size            protocol.WinSize
+	generation      uint64
 	client          *ClientConn
 	composited      bool
 	followers       map[*ClientConn]struct{}
@@ -282,6 +285,10 @@ func restoreSession(d *Daemon, snap SessionSnapshot, ptmx *os.File) (*Session, e
 	_ = unix.SetNonblock(wakeRFD, true)
 
 	termVT := vt.RestoreTerminal(snap.VT)
+	gen := snap.Generation
+	if termVT.Generation > gen {
+		gen = termVT.Generation
+	}
 	s := &Session{
 		id:           snap.ID,
 		daemon:       d,
@@ -296,6 +303,7 @@ func restoreSession(d *Daemon, snap SessionSnapshot, ptmx *os.File) (*Session, e
 		name:         snap.Name,
 		vt:           termVT,
 		size:         snap.Size,
+		generation:   gen,
 		followers:    make(map[*ClientConn]struct{}),
 		lastSeenGen:  snap.LastSeenGen,
 		lastSeenBell: snap.LastSeenBell,
@@ -377,6 +385,7 @@ func (s *Session) Snapshot() SessionSnapshot {
 		CreatedAt:    s.createdAt,
 		InitialCwd:   s.initialCwd,
 		Size:         s.size,
+		Generation:   s.generation,
 		LastSeenGen:  s.lastSeenGen,
 		LastSeenBell: s.lastSeenBell,
 		LastActiveAt: s.lastActiveAt,
@@ -444,7 +453,17 @@ func (s *Session) queryReplyLoop() {
 			return
 		case reply := <-s.queryReplyCh:
 			if len(reply) > 0 && !s.frozen.Load() && !s.closing.Load() {
-				_, _ = s.ptmx.Write(reply)
+				s.ptmxWriteMu.Lock()
+				s.mu.Lock()
+				canWrite := !s.exited && !s.frozen.Load() && !s.closing.Load()
+				if canWrite {
+					s.generation++
+				}
+				s.mu.Unlock()
+				if canWrite {
+					_, _ = s.ptmx.Write(reply)
+				}
+				s.ptmxWriteMu.Unlock()
 			}
 		}
 	}
@@ -543,6 +562,7 @@ func (s *Session) readLoop() {
 				s.vt.OnClipboard = nil
 			}
 			s.vt.Write(chunk)
+			s.generation++
 			s.lastActiveAt = time.Now()
 			client := s.client
 			paused := s.paused
@@ -696,13 +716,57 @@ drained:
 	}
 }
 
+// ErrGenerationMismatch is returned when a guarded send observes that the
+// session's generation counter moved before the write could occur.
+var ErrGenerationMismatch = errors.New("session generation changed")
+
 // WriteInput writes raw bytes from the attached client directly to the PTY.
 func (s *Session) WriteInput(data []byte) error {
-	if len(data) == 0 {
-		return nil
+	_, err := s.writeInput(data, nil, false)
+	return err
+}
+
+// SendInput writes raw bytes to the PTY, optionally requiring the session's
+// generation counter to equal *ifGeneration under the session lock. If the
+// generation moved, nothing is written and ErrGenerationMismatch is returned.
+func (s *Session) SendInput(data []byte, ifGeneration *uint64) (protocol.SessionInfo, error) {
+	return s.writeInput(data, ifGeneration, true)
+}
+
+func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo bool) (protocol.SessionInfo, error) {
+	if len(data) == 0 && ifGeneration == nil {
+		return protocol.SessionInfo{}, nil
 	}
+
+	s.ptmxWriteMu.Lock()
 	s.mu.Lock()
+	if s.exited {
+		s.mu.Unlock()
+		s.ptmxWriteMu.Unlock()
+		return protocol.SessionInfo{}, errors.New("session has exited")
+	}
+	if ifGeneration != nil && s.generation != *ifGeneration {
+		cur := s.generation
+		var info protocol.SessionInfo
+		if wantInfo {
+			info = s.infoLocked()
+		}
+		s.mu.Unlock()
+		s.ptmxWriteMu.Unlock()
+		return info, fmt.Errorf("%w (expected %d, current %d)", ErrGenerationMismatch, *ifGeneration, cur)
+	}
+	if len(data) == 0 {
+		var info protocol.SessionInfo
+		if wantInfo {
+			info = s.infoLocked()
+		}
+		s.mu.Unlock()
+		s.ptmxWriteMu.Unlock()
+		return info, nil
+	}
+
 	s.vt.SnoopClientInput(data)
+	s.generation++
 	s.lastActiveAt = time.Now()
 	var snooped outerTermProfile
 	hasSnooped := false
@@ -727,12 +791,19 @@ func (s *Session) WriteInput(data []byte) error {
 	}
 	s.mu.Unlock()
 
+	_, err := s.ptmx.Write(data)
+	s.ptmxWriteMu.Unlock()
+
 	if hasSnooped {
 		s.daemon.observeSnoopedProfile(snooped)
 	}
-
-	_, err := s.ptmx.Write(data)
-	return err
+	if err != nil {
+		return protocol.SessionInfo{}, err
+	}
+	if wantInfo {
+		return s.Info(), nil
+	}
+	return protocol.SessionInfo{}, nil
 }
 
 // Resize updates PTY window size (including pixel dimensions) and reflows the shadow VT.
@@ -770,6 +841,7 @@ func (s *Session) resizeLocked(sz protocol.WinSize) {
 		Y:    sz.YPixel,
 	})
 	s.vt.ResizeWithPixels(int(sz.Rows), int(sz.Cols), int(sz.XPixel), int(sz.YPixel))
+	s.generation++
 	if s.client != nil && !s.paused {
 		s.lastSeenGen = s.vt.Generation
 	}
@@ -925,8 +997,13 @@ func (s *Session) ExtractPaneSelection(rows, cols, scrollOffset int, sel vt.Pane
 // SendFocusEvent sends CSI I (focus-in) or CSI O (focus-out) to the PTY when
 // the session has FocusEvents (?1004) enabled.
 func (s *Session) SendFocusEvent(focused bool) {
+	s.ptmxWriteMu.Lock()
+	defer s.ptmxWriteMu.Unlock()
 	s.mu.Lock()
 	wants := !s.exited && s.vt.FocusEvents
+	if wants {
+		s.generation++
+	}
 	s.mu.Unlock()
 	if !wants {
 		return
@@ -1169,6 +1246,7 @@ func (s *Session) infoLocked() protocol.SessionInfo {
 		CreatedAt:    s.createdAt,
 		LastActiveAt: s.lastActiveAt,
 		Scrollback:   len(s.vt.Main.Scrollback),
+		Generation:   s.generation,
 		UnreadOutput: unreadOutput,
 		HasBell:      hasBell,
 	}

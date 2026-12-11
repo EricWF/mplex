@@ -1134,6 +1134,28 @@ func (m *multiStringFlag) Set(v string) error {
 	return nil
 }
 
+type optionalUint64Flag struct {
+	set bool
+	val uint64
+}
+
+func (f *optionalUint64Flag) String() string {
+	if !f.set {
+		return ""
+	}
+	return strconv.FormatUint(f.val, 10)
+}
+
+func (f *optionalUint64Flag) Set(s string) error {
+	v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid generation %q: must be a non-negative integer", s)
+	}
+	f.val = v
+	f.set = true
+	return nil
+}
+
 func runSendCmd(socketPath string, args []string) error {
 	fs := flag.NewFlagSet("mplex send", flag.ContinueOnError)
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
@@ -1142,10 +1164,13 @@ func runSendCmd(socketPath string, args []string) error {
 	jsonOut := fs.Bool("json", false, "output send result as JSON")
 	var keys multiStringFlag
 	fs.Var(&keys, "key", "special key to send (repeatable: enter, ctrl-c, ctrl-d, esc, tab, up, down, ...)")
+	var ifGen optionalUint64Flag
+	fs.Var(&ifGen, "if-generation", "only write if the session's generation equals N (fails if it changed)")
 
 	parseArgs, afterDash := reorderFlagsBeforeDash(args, map[string]bool{
-		"socket": true,
-		"key":    true,
+		"socket":        true,
+		"key":           true,
+		"if-generation": true,
 	})
 	if err := fs.Parse(parseArgs); err != nil {
 		return err
@@ -1153,7 +1178,7 @@ func runSendCmd(socketPath string, args []string) error {
 
 	rem := fs.Args()
 	if len(rem) == 0 {
-		return fmt.Errorf("usage: mplex send <session> [text...] [--enter] [--key <key>] [--stdin] [--json]")
+		return fmt.Errorf("usage: mplex send <session> [text...] [--enter] [--key <key>] [--stdin] [--if-generation N] [--json]")
 	}
 	target := rem[0]
 	textParts := append([]string{}, rem[1:]...)
@@ -1192,7 +1217,12 @@ func runSendCmd(socketPath string, args []string) error {
 	}
 	defer rc.Close()
 
-	resp, err := rc.SendToSession(target, payload.Bytes())
+	var resp protocol.SendResp
+	if ifGen.set {
+		resp, err = rc.SendToSessionIfGeneration(target, payload.Bytes(), ifGen.val)
+	} else {
+		resp, err = rc.SendToSession(target, payload.Bytes())
+	}
 	if err != nil {
 		return err
 	}
@@ -1771,7 +1801,7 @@ Usage:
   mplex capture <name> [flags]              Read a session's screen/scrollback (--lines, --scrollback, --ansi, -f/--follow, --json)
   mplex follow <name> [flags]               Stream live read-only output from a session (--history, --lines)
   mplex wait <name> [flags]                 Wait for a session condition (--match, --idle, --exit, --scrollback, --timeout, --json)
-  mplex send <name> [text...] [flags]       Send input/keys to a session without attaching (--enter, --key, --stdin, --json)
+  mplex send <name> [text...] [flags]       Send input/keys to a session without attaching (--enter, --key, --stdin, --if-generation, --json)
   mplex mcp                                 Run built-in stdio MCP server (JSON-RPC 2.0) for LLM/agent integrations
   mplex rename <old> <new> [--json]         Rename a session
   mplex kill <name> | --all [--json]        Kill one or all sessions

@@ -117,7 +117,7 @@ For example, in **Ghostty** (`~/.config/ghostty/config`) or **Kitty** / **WezTer
 Every session-management command works non-interactively and supports `--json` output, and `mplex` ships a **built-in stdio MCP server** with zero external dependencies:
 
 ```bash
-# Structured session inventory (includes id, pid, fg_command, cwd, title, scrollback, attached, unread_output, has_bell)
+# Structured session inventory (includes id, pid, fg_command, cwd, title, scrollback, generation, attached, unread_output, has_bell)
 mplex list --json
 
 # Create detached sessions with structured metadata output
@@ -139,6 +139,8 @@ mplex wait build --exit --timeout 5m --json
 # Send commands or special keys to a session without detaching/stealing the user's window
 mplex send api "npm test" --enter
 mplex send api --key ctrl-c --json
+# Guarded send: only write if session generation still matches the captured value (atomic check under session lock)
+mplex send api "yes" --enter --if-generation 42
 
 # Remotely switch the active terminal window to a target session
 mplex switch api --json

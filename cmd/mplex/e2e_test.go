@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2848,5 +2851,262 @@ func TestE2ELiveDaemonUpgrade(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("interactive client did not exit cleanly after Ctrl+D")
+	}
+}
+
+func TestNonASCIIWindowTitleEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "mplex")
+	sock := shortTempSock(t)
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	defer func() {
+		_ = exec.Command(bin, "--socket", sock, "kill", "--all").Run()
+	}()
+
+	cleanEnv := append(os.Environ(),
+		"MPLEX_SESSION=",
+		"MPLEX_SESSION_ID=",
+		"MPLEX_SOCKET=",
+		"MPLEX_NO_UPDATE_CHECK=1",
+	)
+	runCLI := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command(bin, append([]string{"--socket", sock}, args...)...)
+		cmd.Env = cleanEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("mplex %v failed: %v\n%s", args, err, out)
+		}
+		return out
+	}
+
+	// Simulate Claude Code: print a prompt "❯ ", then set OSC 0 title to "✳ Claude Code",
+	// and then test the exact repro "\e]0;✳ X\a".
+	script := `printf '❯ '; printf '\033]0;✳ Claude Code\007'; exec sleep 30`
+	runCLI("new", "claude", "-d", "--", "/bin/sh", "-c", script)
+
+	var capResp protocol.CaptureResp
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		out := runCLI("capture", "claude", "--json")
+		if err := json.Unmarshal(out, &capResp); err == nil && capResp.Session.Title == "✳ Claude Code" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if capResp.Session.Title != "✳ Claude Code" {
+		t.Fatalf("session title = %q, want %q", capResp.Session.Title, "✳ Claude Code")
+	}
+	if strings.Contains(capResp.Text, "Claude") || strings.Contains(capResp.Text, "\ufffd") {
+		t.Fatalf("non-ASCII title spilled onto screen:\n%q", capResp.Text)
+	}
+	if strings.TrimSpace(capResp.Text) != "❯" {
+		t.Fatalf("unexpected captured prompt text: %q, want %q", capResp.Text, "❯")
+	}
+}
+
+func TestGenerationAndGuardedSendEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "mplex")
+	sock := shortTempSock(t)
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	defer func() {
+		_ = exec.Command(bin, "--socket", sock, "kill", "--all").Run()
+	}()
+
+	cleanEnv := append(os.Environ(),
+		"MPLEX_SESSION=",
+		"MPLEX_SESSION_ID=",
+		"MPLEX_SOCKET=",
+		"MPLEX_NO_UPDATE_CHECK=1",
+	)
+	runCLI := func(args ...string) ([]byte, error) {
+		cmd := exec.Command(bin, append([]string{"--socket", sock}, args...)...)
+		cmd.Env = cleanEnv
+		return cmd.CombinedOutput()
+	}
+
+	// 1. Silent session (zero initial output) MUST still emit integer "generation": 0 in JSON!
+	if out, err := runCLI("new", "silent", "-d", "--", "/bin/sh", "-c", "stty -echo; exec cat > /dev/null"); err != nil {
+		t.Fatalf("new silent failed: %v\n%s", err, out)
+	}
+	silentCapOut, err := runCLI("capture", "silent", "--json")
+	if err != nil {
+		t.Fatalf("capture silent failed: %v\n%s", err, silentCapOut)
+	}
+	var rawCap map[string]any
+	if err := json.Unmarshal(silentCapOut, &rawCap); err != nil {
+		t.Fatalf("unmarshal silent capture: %v\n%s", err, silentCapOut)
+	}
+	rawSess, ok := rawCap["session"].(map[string]any)
+	if !ok {
+		t.Fatalf("capture --json missing session object: %s", silentCapOut)
+	}
+	rawGenVal, hasGen := rawSess["generation"]
+	if !hasGen {
+		t.Fatalf("capture --json session missing 'generation' key when 0: %s", silentCapOut)
+	}
+	silentGen := uint64(rawGenVal.(float64))
+
+	// list --json must also include "generation" key.
+	listOut, err := runCLI("list", "--json")
+	if err != nil {
+		t.Fatalf("list --json failed: %v\n%s", err, listOut)
+	}
+	var rawList []map[string]any
+	if err := json.Unmarshal(listOut, &rawList); err != nil || len(rawList) != 1 {
+		t.Fatalf("unmarshal list --json: err=%v out=%s", err, listOut)
+	}
+	if _, ok := rawList[0]["generation"]; !ok {
+		t.Fatalf("list --json session missing 'generation' key: %s", listOut)
+	}
+
+	// Guarded send with --if-generation 0 (or initial silentGen) succeeds and bumps generation!
+	sendZeroOut, err := runCLI("send", "silent", "ping", "--if-generation", strconv.FormatUint(silentGen, 10), "--json")
+	if err != nil {
+		t.Fatalf("guarded send on silent session failed: %v\n%s", err, sendZeroOut)
+	}
+	var rawSend map[string]any
+	if err := json.Unmarshal(sendZeroOut, &rawSend); err != nil {
+		t.Fatalf("unmarshal send --json: %v\n%s", err, sendZeroOut)
+	}
+	sendSess, ok := rawSend["session"].(map[string]any)
+	if !ok {
+		t.Fatalf("send --json missing session object: %s", sendZeroOut)
+	}
+	if _, ok := sendSess["generation"]; !ok {
+		t.Fatalf("send --json session missing 'generation' key: %s", sendZeroOut)
+	}
+	if uint64(sendSess["generation"].(float64)) <= silentGen {
+		t.Fatalf("send --json generation did not increment: before=%d after=%v", silentGen, sendSess["generation"])
+	}
+
+	// 2. Interactive shell session: verify capture -> guarded send succeeds -> stale guarded send fails & writes nothing.
+	recvFile := filepath.Join(tmp, "shell-received.txt")
+	if out, err := runCLI("new", "work", "-d", "--", "/bin/sh"); err != nil {
+		t.Fatalf("new work failed: %v\n%s", err, out)
+	}
+	if out, err := runCLI("send", "work", "echo READY_WORK", "--enter"); err != nil {
+		t.Fatalf("send READY_WORK failed: %v\n%s", err, out)
+	}
+	var workCap protocol.CaptureResp
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := runCLI("capture", "work", "--json")
+		if err == nil && json.Unmarshal(out, &workCap) == nil && strings.Contains(workCap.Text, "READY_WORK") {
+			// Wait briefly for prompt to settle so generation is stable.
+			time.Sleep(100 * time.Millisecond)
+			if out2, err2 := runCLI("capture", "work", "--json"); err2 == nil {
+				_ = json.Unmarshal(out2, &workCap)
+			}
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	genMatch := workCap.Session.Generation
+	if genMatch == 0 {
+		t.Fatalf("expected non-zero generation for work session")
+	}
+
+	// Flag placed AFTER positional args AND with matching generation: must succeed.
+	cmdLine := fmt.Sprintf("echo MATCHED_WRITE >> %s", recvFile)
+	if out, err := runCLI("send", "work", cmdLine, "--enter", "--if-generation", strconv.FormatUint(genMatch, 10)); err != nil {
+		t.Fatalf("guarded send with matching gen %d failed: %v\n%s", genMatch, err, out)
+	}
+
+	// Same genMatch is now stale -> MUST exit non-zero and write NOTHING!
+	staleCmdLine := fmt.Sprintf("echo STALE_SHOULD_NOT_WRITE >> %s", recvFile)
+	if out, err := runCLI("send", "work", staleCmdLine, "--enter", "--if-generation", strconv.FormatUint(genMatch, 10)); err == nil {
+		t.Fatalf("expected stale --if-generation %d to fail, but succeeded:\n%s", genMatch, out)
+	}
+
+	// Invalid flag values must exit non-zero.
+	for _, bad := range []string{"-1", "abc"} {
+		if out, err := runCLI("send", "work", "hi", "--if-generation", bad); err == nil {
+			t.Fatalf("expected --if-generation %q to fail, got:\n%s", bad, out)
+		}
+	}
+
+	// Wait for MATCHED_WRITE and confirm STALE_SHOULD_NOT_WRITE never arrived.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(recvFile); err == nil && strings.Contains(string(b), "MATCHED_WRITE") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	gotFile, err := os.ReadFile(recvFile)
+	if err != nil {
+		t.Fatalf("read recvFile: %v", err)
+	}
+	if !strings.Contains(string(gotFile), "MATCHED_WRITE") {
+		t.Fatalf("expected MATCHED_WRITE in %q", string(gotFile))
+	}
+	if strings.Contains(string(gotFile), "STALE_SHOULD_NOT_WRITE") {
+		t.Fatalf("stale guarded send wrote to session: %q", string(gotFile))
+	}
+
+	// 3. Older daemon (missing SupportsGuardedSend in HelloResp) MUST refuse --if-generation
+	// with non-zero exit and receive ZERO send frames!
+	oldSock := shortTempSock(t)
+	ln, err := net.Listen("unix", oldSock)
+	if err != nil {
+		t.Fatalf("listen oldSock: %v", err)
+	}
+	defer ln.Close()
+
+	var oldDaemonSends atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					frame, err := protocol.ReadFrame(c)
+					if err != nil {
+						return
+					}
+					switch frame.Type {
+					case protocol.MsgHello:
+						_ = protocol.WriteJSON(c, protocol.MsgHelloResp, protocol.HelloResp{
+							ClientID:            "c1",
+							DaemonVersion:       "v0.6.0",
+							SupportsLiveUpgrade: true,
+						})
+					case protocol.MsgSendReq, protocol.MsgSendGuardedReq:
+						oldDaemonSends.Add(1)
+						_ = protocol.WriteJSON(c, protocol.MsgSendResp, protocol.SendResp{
+							Session: protocol.SessionInfo{ID: "s1", Name: "work"},
+							Bytes:   1,
+						})
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	oldCmd := exec.Command(bin, "--socket", oldSock, "send", "work", "DANGER", "--enter", "--if-generation", "0")
+	oldCmd.Env = cleanEnv
+	oldOut, oldErr := oldCmd.CombinedOutput()
+	if oldErr == nil {
+		t.Fatalf("expected --if-generation against older daemon to exit non-zero, got:\n%s", oldOut)
+	}
+	if !strings.Contains(string(oldOut), "--if-generation") {
+		t.Fatalf("unexpected error output against older daemon:\n%s", oldOut)
+	}
+	if got := oldDaemonSends.Load(); got != 0 {
+		t.Fatalf("older daemon received %d send frames; expected 0", got)
 	}
 }
