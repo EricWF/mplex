@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -1215,5 +1216,495 @@ func TestGuardedSendRefusedByOlderDaemon(t *testing.T) {
 	}
 	if got := sendFramesReceived.Load(); got != 1 {
 		t.Fatalf("expected 1 plain send frame, got %d", got)
+	}
+}
+
+func TestClientWindowAndPIDMetadata(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-cw-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+	d := daemon.New(sock)
+	go func() { _ = d.Start() }()
+	defer d.Close()
+
+	var rpc *client.RPCConn
+	waitFor(t, 2*time.Second, "daemon socket", func() bool {
+		c, err := client.Dial(sock, nil)
+		if err != nil {
+			return false
+		}
+		rpc = c
+		return true
+	})
+	defer rpc.Close()
+
+	// Create two sessions while detached.
+	s1, err := rpc.Create(protocol.CreateReq{
+		Name: "api",
+		Cmd:  []string{"/bin/sh"},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	})
+	if err != nil {
+		t.Fatalf("create api: %v", err)
+	}
+	s2, err := rpc.Create(protocol.CreateReq{
+		Name: "logs",
+		Cmd:  []string{"/bin/sh"},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	})
+	if err != nil {
+		t.Fatalf("create logs: %v", err)
+	}
+	if s1.PID <= 0 || s1.FgPID <= 0 {
+		t.Fatalf("expected positive PID and FgPID on created session, got pid=%d fg_pid=%d", s1.PID, s1.FgPID)
+	}
+	if s1.Attached || s1.Client != nil {
+		t.Fatalf("expected detached session to have Client=nil, got %+v", s1.Client)
+	}
+
+	// Non-interactive RPC connection must NOT appear in ListClients().
+	clients, err := rpc.ListClients()
+	if err != nil {
+		t.Fatalf("ListClients empty: %v", err)
+	}
+	if len(clients) != 0 {
+		t.Fatalf("expected 0 interactive clients, got %+v", clients)
+	}
+
+	// Connect interactive client 1 with explicit window/PID metadata and attach to api.
+	var out1 bytes.Buffer
+	c1, err := client.Dial(sock, &out1)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer c1.Close()
+
+	h1, err := c1.Hello(protocol.HelloReq{
+		PID:          42420,
+		PPID:         42400,
+		TerminalPID:  42000,
+		TerminalName: "ghostty",
+		TTY:          "/dev/pts/7",
+		WindowTitle:  true,
+		Size:         protocol.WinSize{Rows: 30, Cols: 110, XPixel: 1100, YPixel: 600},
+		Term:         "xterm-ghostty",
+		TermProgram:  "ghostty",
+		Window: &protocol.WindowInfo{
+			WindowID:       "0x2a00001",
+			Term:           "xterm-ghostty",
+			TermProgram:    "ghostty",
+			TermProgramVer: "1.1.3",
+			BundleID:       "com.mitchellh.ghostty",
+			Display:        ":0",
+			WaylandDisplay: "wayland-0",
+			SessionType:    "wayland",
+			Desktop:        "Hyprland",
+			Env: map[string]string{
+				"HYPRLAND_INSTANCE_SIGNATURE": "sig-1",
+				"KITTY_WINDOW_ID":             "4",
+			},
+		},
+		Interactive: true,
+	})
+	if err != nil {
+		t.Fatalf("c1 hello: %v", err)
+	}
+	if !h1.SupportsListClients {
+		t.Fatalf("expected SupportsListClients=true in HelloResp")
+	}
+
+	att, err := c1.Attach(protocol.AttachReq{
+		Target: s1.ID,
+		Size:   protocol.WinSize{Rows: 30, Cols: 110, XPixel: 1100, YPixel: 600},
+	})
+	if err != nil {
+		t.Fatalf("c1 attach: %v", err)
+	}
+	if att.Session.Client == nil {
+		t.Fatalf("expected AttachResp.Session.Client to be populated")
+	}
+	if att.Session.Client.PID != 42420 || att.Session.Client.PPID != 42400 ||
+		att.Session.Client.TerminalPID != 42000 || att.Session.Client.TerminalName != "ghostty" ||
+		att.Session.Client.TTY != "/dev/pts/7" {
+		t.Fatalf("unexpected client process metadata: %+v", att.Session.Client)
+	}
+	if att.Session.Client.Window == nil ||
+		att.Session.Client.Window.WindowID != "0x2a00001" ||
+		att.Session.Client.Window.Title != "[api]" ||
+		att.Session.Client.Window.BundleID != "com.mitchellh.ghostty" ||
+		att.Session.Client.Window.Rows != 30 || att.Session.Client.Window.Cols != 110 ||
+		att.Session.Client.Window.Env["HYPRLAND_INSTANCE_SIGNATURE"] != "sig-1" {
+		t.Fatalf("unexpected client window metadata: %+v", att.Session.Client.Window)
+	}
+
+	// Live resize updates client.window geometry.
+	if err := c1.SendResize(protocol.WinSize{Rows: 45, Cols: 140, XPixel: 1400, YPixel: 900}); err != nil {
+		t.Fatalf("SendResize: %v", err)
+	}
+	// Live OSC 0 title emitted inside session updates client.window.title during passthrough.
+	if _, err := rpc.SendToSession(s1.ID, []byte("printf '\\033]0;live-title\\007'\n")); err != nil {
+		t.Fatalf("send title: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sessions, err := rpc.List()
+		if err == nil {
+			for _, s := range sessions {
+				if s.ID == s1.ID && s.Client != nil && s.Client.Window != nil &&
+					s.Client.Window.Title == "live-title" && s.Client.Window.Rows == 45 && s.Client.Window.Cols == 140 {
+					goto liveUpdated
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for live title and resize to reflect in SessionInfo.Client.Window")
+
+liveUpdated:
+	// Connect interactive client 2 with PID=0 to verify socket peer PID fallback.
+	c2, err := client.Dial(sock, nil)
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer c2.Close()
+	if _, err := c2.Hello(protocol.HelloReq{
+		Size:        protocol.WinSize{Rows: 24, Cols: 80},
+		Term:        "xterm-256color",
+		TermProgram: "WezTerm",
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("c2 hello: %v", err)
+	}
+
+	clients, err = rpc.ListClients()
+	if err != nil {
+		t.Fatalf("ListClients: %v", err)
+	}
+	if len(clients) != 2 {
+		t.Fatalf("expected 2 interactive clients, got %d: %+v", len(clients), clients)
+	}
+	var gotC2 *protocol.ClientInfo
+	for i := range clients {
+		if clients[i].ID != h1.ClientID {
+			gotC2 = &clients[i]
+		}
+	}
+	if gotC2 == nil {
+		t.Fatalf("c2 missing from ListClients")
+	}
+	if gotC2.PID != os.Getpid() {
+		t.Fatalf("expected peer PID fallback %d on c2, got %d", os.Getpid(), gotC2.PID)
+	}
+	if gotC2.Window == nil || gotC2.Window.TermProgram != "WezTerm" {
+		t.Fatalf("expected TermProgram backfill on c2.Window, got %+v", gotC2.Window)
+	}
+
+	// Switch c1 into split layout hosting both api (s1) and logs (s2), with logs focused.
+	layoutResp, err := c1.SetLayout(protocol.LayoutReq{
+		OuterSize: protocol.WinSize{Rows: 40, Cols: 160, XPixel: 1600, YPixel: 800},
+		Panes: []protocol.PaneSpec{
+			{PaneID: "p1", SessionID: s1.ID, Row: 0, Col: 0, Rows: 40, Cols: 79, ContentRow: 1, ContentRows: 39, ContentCols: 79, Focused: false},
+			{PaneID: "p2", SessionID: s2.ID, Row: 0, Col: 80, Rows: 40, Cols: 80, ContentRow: 1, ContentRows: 39, ContentCols: 80, Focused: true},
+		},
+		Dividers: []protocol.DividerSpec{{Vertical: true, Row: 0, Col: 79, Length: 40}},
+	})
+	if err != nil {
+		t.Fatalf("SetLayout: %v", err)
+	}
+	if len(layoutResp.Sessions) != 2 {
+		t.Fatalf("expected 2 sessions in LayoutResp, got %d", len(layoutResp.Sessions))
+	}
+
+	sessions, err := rpc.List()
+	if err != nil {
+		t.Fatalf("List during split: %v", err)
+	}
+	for _, s := range sessions {
+		if !s.Attached || s.Client == nil {
+			t.Fatalf("expected split session %s to have attached client", s.Name)
+		}
+		if !s.Client.Split || len(s.Client.SessionIDs) != 2 || s.Client.FocusedSessionID != s2.ID {
+			t.Fatalf("unexpected split client metadata on %s: %+v", s.Name, s.Client)
+		}
+		if s.Client.Window == nil || s.Client.Window.Title != "[logs]" {
+			t.Fatalf("expected focused pane window title '[logs]' on %s, got %+v", s.Name, s.Client.Window)
+		}
+	}
+
+	// Rename logs -> backend and confirm client metadata reflects the new session name.
+	if _, err := rpc.Rename(s2.ID, "backend"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	clients, err = rpc.ListClients()
+	if err != nil {
+		t.Fatalf("ListClients after rename: %v", err)
+	}
+	for _, ci := range clients {
+		if ci.ID == h1.ClientID {
+			if ci.SessionName != "backend" || len(ci.SessionNames) != 2 || ci.SessionNames[1] != "backend" {
+				t.Fatalf("expected renamed session in ClientInfo, got %+v", ci)
+			}
+		}
+	}
+
+	// Detach c1 -> sessions become detached with Client == nil.
+	if err := c1.Detach("", ""); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	sessions, err = rpc.List()
+	if err != nil {
+		t.Fatalf("List after detach: %v", err)
+	}
+	for _, s := range sessions {
+		if s.Attached || s.Client != nil {
+			t.Fatalf("expected detached session %s to have Client=nil, got %+v", s.Name, s.Client)
+		}
+	}
+}
+
+func TestListClientsUnsupportedAgainstOlderDaemon(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-oldc-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "old.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					frame, err := protocol.ReadFrame(c)
+					if err != nil {
+						return
+					}
+					if frame.Type == protocol.MsgHello {
+						_ = protocol.WriteJSON(c, protocol.MsgHelloResp, protocol.HelloResp{
+							ClientID:            "c1",
+							DaemonVersion:       "v0.6.1",
+							SupportsLiveUpgrade: true,
+							SupportsGuardedSend: true,
+						})
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	rc, err := client.Dial(sock, nil)
+	if err != nil {
+		t.Fatalf("dial old daemon: %v", err)
+	}
+	defer rc.Close()
+
+	if _, err := rc.ListClients(); err == nil {
+		t.Fatalf("expected ListClients against older daemon to fail")
+	} else if !errors.Is(err, client.ErrListClientsUnsupported) {
+		t.Fatalf("expected ErrListClientsUnsupported, got: %v", err)
+	}
+}
+
+func TestSessionStateAndAutoClearOnInput(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-st-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+	d := daemon.New(sock)
+	go func() { _ = d.Start() }()
+	defer d.Close()
+
+	var cli *client.RPCConn
+	waitFor(t, 2*time.Second, "daemon ready", func() bool {
+		c, err := client.Dial(sock, nil)
+		if err != nil {
+			return false
+		}
+		cli = c
+		return true
+	})
+	defer cli.Close()
+
+	hResp, err := cli.Hello(protocol.HelloReq{
+		Size:        protocol.WinSize{Rows: 24, Cols: 80},
+		Term:        "xterm-256color",
+		Interactive: true,
+	})
+	if err != nil || !hResp.SupportsSessionState {
+		t.Fatalf("hello failed or missing SupportsSessionState: resp=%+v err=%v", hResp, err)
+	}
+
+	sess, err := cli.Create(protocol.CreateReq{
+		Name: "claude",
+		Cmd:  []string{"/bin/sh"},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := cli.Attach(protocol.AttachReq{
+		Target: sess.ID,
+		Size:   protocol.WinSize{Rows: 24, Cols: 80},
+	}); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+
+	// 1. Transition working -> needs_input (sticky by default) -> verify human input does NOT clear when ClearOnInput=false.
+	st1, err := cli.SetSessionState(protocol.SetStateReq{
+		Target: sess.ID,
+		State:  "working",
+	})
+	if err != nil || st1.State != protocol.SessionStateWorking || st1.StateUpdatedAt == nil {
+		t.Fatalf("set working failed: st=%+v err=%v", st1, err)
+	}
+
+	st2, err := cli.SetSessionState(protocol.SetStateReq{
+		Target:       sess.ID,
+		State:        "needs-input",
+		Message:      "Approve \x1b[31mBash\x1b[0m\ncommand",
+		ClearOnInput: false,
+	})
+	if err != nil {
+		t.Fatalf("set needs-input: %v", err)
+	}
+	if st2.State != protocol.SessionStateNeedsInput || st2.StateMessage != "Approve Bash command" || st2.ClearOnInput {
+		t.Fatalf("unexpected sticky needs_input state: %+v", st2)
+	}
+
+	if err := cli.SendStdin([]byte("echo hi\n")); err != nil {
+		t.Fatalf("SendStdin: %v", err)
+	}
+	list, err := cli.List()
+	if err != nil || len(list) != 1 || list[0].State != protocol.SessionStateNeedsInput {
+		t.Fatalf("expected sticky needs_input to persist after input, got %+v (err=%v)", list, err)
+	}
+
+	// 2. Now enable ClearOnInput=true. Focus events, terminal query replies, and background
+	//    SendToSession MUST NOT clear the state; real human keystrokes MUST clear it immediately!
+	st3, err := cli.SetSessionState(protocol.SetStateReq{
+		Target:       sess.ID,
+		State:        "needs_input",
+		Message:      "Confirm deploy",
+		ClearOnInput: true,
+	})
+	if err != nil || !st3.ClearOnInput {
+		t.Fatalf("set clear_on_input: st=%+v err=%v", st3, err)
+	}
+
+	nonHumanPayloads := [][]byte{
+		[]byte("\x1b[I"),                          // focus-in
+		[]byte("\x1b[O"),                          // focus-out
+		[]byte("\x1b[I\x1b[1;1R"),                 // focus-in + CPR reply
+		[]byte("\x1b[?62;4c"),                     // DA1 reply
+		[]byte("\x1b[>1;10;0c"),                   // DA2 reply
+		[]byte("\x1b[?1u"),                        // Kitty keyboard query reply
+		[]byte("\x1b[?2026;1$y"),                  // DECRPM reply
+		[]byte("\x1b]11;rgb:0000/0000/0000\x07"),  // OSC 11 reply
+		[]byte("\x1bP>|ghostty 1.1.3\x1b\\"),      // XTVERSION reply
+		[]byte("\x1b_Gi=1;OK\x1b\\"),              // Kitty graphics ack
+	}
+	for _, p := range nonHumanPayloads {
+		if err := cli.SendStdin(p); err != nil {
+			t.Fatalf("SendStdin(%q): %v", p, err)
+		}
+	}
+	// Programmatic SendToSession (background automation) should also NOT clear human-input guard.
+	if _, err := cli.SendToSession(sess.ID, []byte(" ")); err != nil {
+		t.Fatalf("SendToSession: %v", err)
+	}
+	list, err = cli.List()
+	if err != nil || len(list) != 1 || list[0].State != protocol.SessionStateNeedsInput {
+		t.Fatalf("non-human replies or SendToSession prematurely cleared state: %+v", list)
+	}
+
+	// Real human keystroke ('y') MUST clear state, message, timestamp, and clear_on_input!
+	if err := cli.SendStdin([]byte("y")); err != nil {
+		t.Fatalf("SendStdin('y'): %v", err)
+	}
+	waitFor(t, 2*time.Second, "human keystroke clears needs_input state", func() bool {
+		ls, err := cli.List()
+		return err == nil && len(ls) == 1 && ls[0].State == "" && ls[0].StateMessage == "" && !ls[0].ClearOnInput && ls[0].StateUpdatedAt == nil
+	})
+
+	// 3. Explicit idle -> clear transitions.
+	stIdle, err := cli.SetSessionState(protocol.SetStateReq{Target: sess.ID, State: "idle", Message: "Turn complete"})
+	if err != nil || stIdle.State != protocol.SessionStateIdle || stIdle.StateMessage != "Turn complete" {
+		t.Fatalf("set idle failed: st=%+v err=%v", stIdle, err)
+	}
+	stCleared, err := cli.SetSessionState(protocol.SetStateReq{Target: sess.ID, State: "clear"})
+	if err != nil || stCleared.State != "" || stCleared.StateMessage != "" || stCleared.StateUpdatedAt != nil {
+		t.Fatalf("clear state failed: st=%+v err=%v", stCleared, err)
+	}
+
+	// 4. Invalid state returns error.
+	if _, err := cli.SetSessionState(protocol.SetStateReq{Target: sess.ID, State: "bogus"}); err == nil {
+		t.Fatalf("expected error for invalid state")
+	}
+}
+
+func TestSetSessionStateUnsupportedAgainstOlderDaemon(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-oldst-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "old.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					frame, err := protocol.ReadFrame(c)
+					if err != nil {
+						return
+					}
+					if frame.Type == protocol.MsgHello {
+						_ = protocol.WriteJSON(c, protocol.MsgHelloResp, protocol.HelloResp{
+							ClientID:            "c1",
+							DaemonVersion:       "v0.6.1",
+							SupportsLiveUpgrade: true,
+							SupportsGuardedSend: true,
+						})
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	rc, err := client.Dial(sock, nil)
+	if err != nil {
+		t.Fatalf("dial old daemon: %v", err)
+	}
+	defer rc.Close()
+
+	if _, err := rc.SetSessionState(protocol.SetStateReq{Target: "s1", State: "working"}); err == nil {
+		t.Fatalf("expected SetSessionState against older daemon to fail")
+	} else if !errors.Is(err, client.ErrSessionStateUnsupported) {
+		t.Fatalf("expected ErrSessionStateUnsupported, got: %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -213,6 +214,12 @@ func run(args []string) error {
 	case "ls", "list":
 		return runListCmd(socketPath, rest)
 
+	case "clients":
+		return runClientsCmd(socketPath, rest)
+
+	case "state":
+		return runStateCmd(socketPath, rest)
+
 	case "new", "n":
 		return runNewCmd(eff, *nested, rest)
 
@@ -347,9 +354,27 @@ func runListCmd(socketPath string, args []string) error {
 	fs := flag.NewFlagSet("mplex list", flag.ContinueOnError)
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
 	jsonOut := fs.Bool("json", false, "output sessions as JSON")
-	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{"socket": true})
+	wideShort := fs.Bool("w", false, "include foreground PID and attached client/window columns")
+	wideLong := fs.Bool("wide", false, "include foreground PID and attached client/window columns")
+	stateFilterRaw := fs.String("state", "", "filter sessions by state (working, needs_input, idle, clear)")
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{
+		"socket": true,
+		"state":  true,
+	})
 	if err := fs.Parse(parseArgs); err != nil {
 		return err
+	}
+	wide := *wideShort || *wideLong
+
+	hasStateFilter := false
+	var stateFilter string
+	if strings.TrimSpace(*stateFilterRaw) != "" {
+		norm, err := protocol.NormalizeSessionState(*stateFilterRaw)
+		if err != nil {
+			return err
+		}
+		stateFilter = norm
+		hasStateFilter = true
 	}
 
 	rc, err := client.Dial(socketPath, nil)
@@ -366,6 +391,15 @@ func runListCmd(socketPath string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if hasStateFilter {
+		filtered := make([]protocol.SessionInfo, 0, len(sessions))
+		for _, s := range sessions {
+			if s.State == stateFilter {
+				filtered = append(filtered, s)
+			}
+		}
+		sessions = filtered
+	}
 	if *jsonOut {
 		if sessions == nil {
 			sessions = []protocol.SessionInfo{}
@@ -373,16 +407,32 @@ func runListCmd(socketPath string, args []string) error {
 		return writeJSON(sessions)
 	}
 	if len(sessions) == 0 {
+		if hasStateFilter {
+			label := stateFilter
+			if label == "" {
+				label = "none"
+			}
+			fmt.Printf("No active mplex sessions with state %q.\n", label)
+			return nil
+		}
 		fmt.Println("No active mplex sessions.")
 		return nil
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "STATE\tNAME\tCMD\tCWD\tSCROLLBACK\tACTIVE")
+	if wide {
+		fmt.Fprintln(tw, "STATE\tNAME\tSTATUS\tMESSAGE\tPID\tFG_PID\tCMD\tCLIENT\tCLIENT_PID\tTERM_PID\tTERM\tTTY\tWINDOW\tCWD\tSCROLLBACK\tACTIVE")
+	} else {
+		fmt.Fprintln(tw, "STATE\tNAME\tSTATUS\tPID\tCMD\tCWD\tSCROLLBACK\tACTIVE")
+	}
 	for _, s := range sessions {
 		st := "detached"
 		if s.Attached {
 			st = "attached"
+		}
+		agentSt := s.State
+		if agentSt == "" {
+			agentSt = "-"
 		}
 		cmd := s.FgCommand
 		if cmd == "" {
@@ -392,10 +442,355 @@ func runListCmd(socketPath string, args []string) error {
 		if cwd == "" {
 			cwd = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
-			st, s.Name, cmd, cwd, s.Scrollback, formatSince(s.LastActiveAt))
+		if wide {
+			msg := s.StateMessage
+			if msg == "" {
+				msg = "-"
+			}
+			fgPID := formatPID(s.FgPID)
+			cliID := "-"
+			cliPID := "-"
+			termPID := "-"
+			termName := "-"
+			ttyPath := "-"
+			winID := "-"
+			if s.Client != nil {
+				cliID = s.Client.ID
+				cliPID = formatPID(s.Client.PID)
+				termPID = formatPID(s.Client.TerminalPID)
+				termName = formatClientTerm(s.Client)
+				if s.Client.TTY != "" {
+					ttyPath = s.Client.TTY
+				}
+				winID = formatShortWindowID(s.Client)
+			} else if s.AttachedBy != "" {
+				cliID = s.AttachedBy
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+				st, s.Name, agentSt, msg, formatPID(s.PID), fgPID, cmd,
+				cliID, cliPID, termPID, termName, ttyPath, winID,
+				cwd, s.Scrollback, formatSince(s.LastActiveAt))
+			continue
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+			st, s.Name, agentSt, formatPID(s.PID), cmd, cwd, s.Scrollback, formatSince(s.LastActiveAt))
 	}
 	return tw.Flush()
+}
+
+func runStateCmd(socketPath string, args []string) error {
+	fs := flag.NewFlagSet("mplex state", flag.ContinueOnError)
+	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	sessionShort := fs.String("s", "", "target session name or ID (defaults to $MPLEX_SESSION_ID)")
+	sessionLong := fs.String("session", "", "target session name or ID (defaults to $MPLEX_SESSION_ID)")
+	msgShort := fs.String("m", "", "optional short status message (e.g. \"Approve Bash\")")
+	msgLong := fs.String("message", "", "optional short status message (e.g. \"Approve Bash\")")
+	clearOnInput := fs.Bool("clear-on-input", false, "automatically dismiss this state when a human types into the session")
+	quietShort := fs.Bool("q", false, "suppress output and exit 0 silently if not inside an mplex session")
+	quietLong := fs.Bool("quiet", false, "suppress output and exit 0 silently if not inside an mplex session")
+	jsonOut := fs.Bool("json", false, "output session metadata as JSON")
+
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{
+		"socket":  true,
+		"s":       true,
+		"session": true,
+		"m":       true,
+		"message": true,
+	})
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+
+	quiet := *quietShort || *quietLong
+	explicitSession := strings.TrimSpace(*sessionLong)
+	if explicitSession == "" {
+		explicitSession = strings.TrimSpace(*sessionShort)
+	}
+	message := *msgLong
+	if message == "" {
+		message = *msgShort
+	}
+
+	rem := fs.Args()
+	if len(rem) > 2 {
+		return fmt.Errorf("usage: mplex state [working|needs_input|idle|clear] [session] [-m message] [--clear-on-input] [-q] [--json]")
+	}
+
+	// Inspect mode: `mplex state [-s session] [--json]`
+	if len(rem) == 0 {
+		target := explicitSession
+		usedEnv := false
+		if target == "" {
+			target = os.Getenv("MPLEX_SESSION_ID")
+			usedEnv = true
+		}
+		if target == "" {
+			if quiet {
+				return nil
+			}
+			return fmt.Errorf("not inside an mplex session (pass --session <name> or -q)")
+		}
+		rc, err := client.Dial(socketPath, nil)
+		if err != nil {
+			if usedEnv && quiet {
+				return nil
+			}
+			return fmt.Errorf("daemon not running: %w", err)
+		}
+		defer rc.Close()
+
+		sessions, err := rc.List()
+		if err != nil {
+			if usedEnv && quiet {
+				return nil
+			}
+			return err
+		}
+		for _, s := range sessions {
+			if s.ID == target || s.Name == target {
+				if *jsonOut {
+					return writeJSON(s)
+				}
+				if !quiet {
+					label := s.State
+					if label == "" {
+						label = "none"
+					}
+					if s.StateMessage != "" {
+						fmt.Printf("%s: %s\n", label, s.StateMessage)
+					} else {
+						fmt.Println(label)
+					}
+				}
+				return nil
+			}
+		}
+		if usedEnv && quiet {
+			return nil
+		}
+		return fmt.Errorf("session %q not found", target)
+	}
+
+	// Set / clear mode: validate state first so typos fail fast even with -q.
+	normState, err := protocol.NormalizeSessionState(rem[0])
+	if err != nil {
+		return err
+	}
+
+	target := explicitSession
+	if len(rem) == 2 {
+		if target != "" {
+			return fmt.Errorf("session specified both via --session and positional argument")
+		}
+		target = strings.TrimSpace(rem[1])
+	}
+	usedEnv := false
+	if target == "" {
+		target = os.Getenv("MPLEX_SESSION_ID")
+		usedEnv = true
+	}
+	if target == "" {
+		if quiet {
+			return nil
+		}
+		return fmt.Errorf("not inside an mplex session (specify a target session or pass -q to ignore when outside mplex)")
+	}
+
+	rc, err := client.Dial(socketPath, nil)
+	if err != nil {
+		if usedEnv && quiet {
+			return nil
+		}
+		return fmt.Errorf("daemon not running: %w", err)
+	}
+	defer rc.Close()
+
+	sess, err := rc.SetSessionState(protocol.SetStateReq{
+		Target:       target,
+		State:        normState,
+		Message:      message,
+		ClearOnInput: *clearOnInput,
+	})
+	if err != nil {
+		if usedEnv && quiet && !errors.Is(err, client.ErrSessionStateUnsupported) {
+			return nil
+		}
+		return err
+	}
+
+	if *jsonOut {
+		return writeJSON(sess)
+	}
+	if !quiet {
+		if sess.State == "" {
+			fmt.Printf("Cleared state for session %q\n", sess.Name)
+		} else if sess.StateMessage != "" {
+			fmt.Printf("Set session %q state to %s (%s)\n", sess.Name, sess.State, sess.StateMessage)
+		} else {
+			fmt.Printf("Set session %q state to %s\n", sess.Name, sess.State)
+		}
+	}
+	return nil
+}
+
+func runClientsCmd(socketPath string, args []string) error {
+	fs := flag.NewFlagSet("mplex clients", flag.ContinueOnError)
+	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
+	jsonOut := fs.Bool("json", false, "output interactive clients as JSON")
+	parseArgs, _ := reorderFlagsBeforeDash(args, map[string]bool{"socket": true})
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+
+	rc, err := client.Dial(socketPath, nil)
+	if err != nil {
+		if *jsonOut {
+			return writeJSON([]protocol.ClientInfo{})
+		}
+		fmt.Println("No attached mplex clients.")
+		return nil
+	}
+	defer rc.Close()
+
+	clients, err := rc.ListClients()
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		if clients == nil {
+			clients = []protocol.ClientInfo{}
+		}
+		return writeJSON(clients)
+	}
+	if len(clients) == 0 {
+		fmt.Println("No attached mplex clients.")
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "CLIENT\tPID\tTERM_PID\tTERM\tTTY\tWINDOW\tSESSIONS\tTITLE\tACTIVE")
+	for _, c := range clients {
+		cCopy := c
+		ttyPath := c.TTY
+		if ttyPath == "" {
+			ttyPath = "-"
+		}
+		title := "-"
+		if c.Window != nil && c.Window.Title != "" {
+			title = c.Window.Title
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			c.ID,
+			formatPID(c.PID),
+			formatPID(c.TerminalPID),
+			formatClientTerm(&cCopy),
+			ttyPath,
+			formatShortWindowID(&cCopy),
+			formatClientSessions(c),
+			title,
+			formatSince(c.LastActiveAt),
+		)
+	}
+	return tw.Flush()
+}
+
+func formatPID(pid int) string {
+	if pid <= 0 {
+		return "-"
+	}
+	return strconv.Itoa(pid)
+}
+
+func formatClientTerm(c *protocol.ClientInfo) string {
+	if c == nil {
+		return "-"
+	}
+	if c.TerminalName != "" {
+		return c.TerminalName
+	}
+	if c.Window != nil {
+		if c.Window.TermProgram != "" {
+			return c.Window.TermProgram
+		}
+		if c.Window.Term != "" {
+			return c.Window.Term
+		}
+	}
+	return "-"
+}
+
+func formatShortWindowID(c *protocol.ClientInfo) string {
+	if c == nil || c.Window == nil {
+		return "-"
+	}
+	w := c.Window
+	if w.WindowID != "" {
+		return w.WindowID
+	}
+	if len(w.Env) > 0 {
+		switch {
+		case w.Env["KITTY_WINDOW_ID"] != "":
+			return "kitty:" + w.Env["KITTY_WINDOW_ID"]
+		case w.Env["WEZTERM_PANE"] != "":
+			return "wezterm:" + w.Env["WEZTERM_PANE"]
+		case w.Env["ITERM_SESSION_ID"] != "":
+			return "iterm:" + w.Env["ITERM_SESSION_ID"]
+		case w.Env["ALACRITTY_WINDOW_ID"] != "":
+			return "alacritty:" + w.Env["ALACRITTY_WINDOW_ID"]
+		case w.Env["TERM_SESSION_ID"] != "":
+			return "term:" + w.Env["TERM_SESSION_ID"]
+		case w.Env["KONSOLE_DBUS_WINDOW"] != "":
+			return "konsole:" + w.Env["KONSOLE_DBUS_WINDOW"]
+		case w.Env["GNOME_TERMINAL_SCREEN"] != "":
+			return "gnome:" + filepath.Base(w.Env["GNOME_TERMINAL_SCREEN"])
+		case w.Env["WT_SESSION"] != "":
+			return "wt:" + w.Env["WT_SESSION"]
+		case w.Env["TMUX_PANE"] != "":
+			return "tmux:" + w.Env["TMUX_PANE"]
+		case w.Env["ZELLIJ_PANE_ID"] != "":
+			return "zellij:" + w.Env["ZELLIJ_PANE_ID"]
+		}
+	}
+	if w.WaylandDisplay != "" {
+		return w.WaylandDisplay
+	}
+	if w.Display != "" {
+		return w.Display
+	}
+	return "-"
+}
+
+func formatClientSessions(c protocol.ClientInfo) string {
+	if len(c.SessionIDs) == 0 {
+		if c.SessionName != "" {
+			return c.SessionName
+		}
+		if c.SessionID != "" {
+			return c.SessionID
+		}
+		return "-"
+	}
+	if len(c.SessionIDs) == 1 {
+		if len(c.SessionNames) > 0 && c.SessionNames[0] != "" {
+			return c.SessionNames[0]
+		}
+		if c.SessionName != "" {
+			return c.SessionName
+		}
+		return c.SessionIDs[0]
+	}
+	parts := make([]string, 0, len(c.SessionIDs))
+	for i, id := range c.SessionIDs {
+		label := id
+		if i < len(c.SessionNames) && c.SessionNames[i] != "" {
+			label = c.SessionNames[i]
+		}
+		if id == c.FocusedSessionID {
+			label += "*"
+		}
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func runNewCmd(eff effectiveConfig, nested bool, args []string) error {
@@ -1796,7 +2191,10 @@ Usage:
   mplex split [-v|-h] [name|-] [--new]         Split terminal (opens session picker by default)
   mplex unsplit [--client id] [--json]         Unsplit back to focused pane (keeps other sessions alive)
   mplex focus <left|right|up|down|next|prev>   Move focus between split panes
-  mplex list [--json]                       List active sessions
+  mplex list [--state S] [--wide] [--json]  List active sessions (filter by state; --wide adds client/window columns)
+  mplex clients [--json]                    List attached interactive terminal windows (PIDs, TTY, window metadata)
+  mplex state [working|needs_input|idle|clear] [session] [-m msg] [--clear-on-input] [-q] [--json]
+                                            Inspect, mark, or dismiss a session's agent/attention state (defaults to $MPLEX_SESSION_ID)
   mplex status [-q|--name|--json]           Check whether the current shell is inside an mplex session (exits 0 if yes, 1 if no)
   mplex capture <name> [flags]              Read a session's screen/scrollback (--lines, --scrollback, --ansi, -f/--follow, --json)
   mplex follow <name> [flags]               Stream live read-only output from a session (--history, --lines)

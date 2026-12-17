@@ -411,6 +411,45 @@ func (rc *RPCConn) List() ([]protocol.SessionInfo, error) {
 	return resp.Sessions, err
 }
 
+// ErrListClientsUnsupported is returned when a client requests active client
+// metadata against an older daemon that predates MsgListClientsReq.
+var ErrListClientsUnsupported = errors.New("running daemon does not support listing clients")
+
+func (rc *RPCConn) ensureListClientsSupported() error {
+	rc.helloMu.Lock()
+	done := rc.helloDone
+	resp := rc.helloResp
+	rc.helloMu.Unlock()
+
+	if !done {
+		var err error
+		resp, err = rc.Hello(protocol.HelloReq{Interactive: false})
+		if err != nil {
+			return fmt.Errorf("daemon handshake failed: %w", err)
+		}
+	}
+	if !resp.SupportsListClients {
+		ver := resp.DaemonVersion
+		if ver == "" {
+			ver = "older version"
+		}
+		return fmt.Errorf("%w (%s); run 'mplex reload' or restart the daemon", ErrListClientsUnsupported, ver)
+	}
+	return nil
+}
+
+func (rc *RPCConn) ListClients() ([]protocol.ClientInfo, error) {
+	if err := rc.ensureListClientsSupported(); err != nil {
+		return nil, err
+	}
+	var resp protocol.ListClientsResp
+	err := rc.call(protocol.MsgListClientsReq, protocol.ListClientsReq{}, protocol.MsgListClientsResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp.Clients, err
+}
+
 func (rc *RPCConn) Create(req protocol.CreateReq) (protocol.SessionInfo, error) {
 	var resp protocol.CreateResp
 	err := rc.call(protocol.MsgCreateReq, req, protocol.MsgCreateResp, &resp)
@@ -624,4 +663,43 @@ func (rc *RPCConn) UpgradeDaemon(binaryPath string) (protocol.UpgradeDaemonResp,
 		err = errors.New(resp.Error)
 	}
 	return resp, err
+}
+
+// ErrSessionStateUnsupported is returned when a client sets session state
+// against an older daemon that predates MsgSetStateReq.
+var ErrSessionStateUnsupported = errors.New("running daemon does not support session state")
+
+func (rc *RPCConn) ensureSessionStateSupported() error {
+	rc.helloMu.Lock()
+	done := rc.helloDone
+	resp := rc.helloResp
+	rc.helloMu.Unlock()
+
+	if !done {
+		var err error
+		resp, err = rc.Hello(protocol.HelloReq{Interactive: false})
+		if err != nil {
+			return fmt.Errorf("daemon handshake failed: %w", err)
+		}
+	}
+	if !resp.SupportsSessionState {
+		ver := resp.DaemonVersion
+		if ver == "" {
+			ver = "older version"
+		}
+		return fmt.Errorf("%w (%s); run 'mplex reload' or restart the daemon", ErrSessionStateUnsupported, ver)
+	}
+	return nil
+}
+
+func (rc *RPCConn) SetSessionState(req protocol.SetStateReq) (protocol.SessionInfo, error) {
+	if err := rc.ensureSessionStateSupported(); err != nil {
+		return protocol.SessionInfo{}, err
+	}
+	var resp protocol.SetStateResp
+	err := rc.call(protocol.MsgSetStateReq, req, protocol.MsgSetStateResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp.Session, err
 }

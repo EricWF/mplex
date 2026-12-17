@@ -329,6 +329,32 @@ func (d *Daemon) listSessions() []protocol.SessionInfo {
 	return infos
 }
 
+func (d *Daemon) listClients() []protocol.ClientInfo {
+	d.mu.RLock()
+	conns := make([]*ClientConn, 0, len(d.clients))
+	for _, c := range d.clients {
+		conns = append(conns, c)
+	}
+	d.mu.RUnlock()
+
+	clients := make([]protocol.ClientInfo, 0, len(conns))
+	for _, c := range conns {
+		if !c.isInteractive() {
+			continue
+		}
+		if info := c.infoSnapshot(); info != nil {
+			clients = append(clients, *info)
+		}
+	}
+	sort.Slice(clients, func(i, j int) bool {
+		if !clients[i].LastActiveAt.Equal(clients[j].LastActiveAt) {
+			return clients[i].LastActiveAt.After(clients[j].LastActiveAt)
+		}
+		return clients[i].ID < clients[j].ID
+	})
+	return clients
+}
+
 func (d *Daemon) allocateUniqueName(desired, cwd, namingMode string) string {
 	desired = strings.TrimSpace(desired)
 	nameExists := func(cand string) bool {
@@ -486,18 +512,25 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			c.enqueueJSON(protocol.MsgHelloResp, protocol.HelloResp{Error: err.Error()})
 			return
 		}
-		c.setHello(req)
+		c.setHello(req, peerPID(c.conn))
 		d.observeClientHello(req)
 		c.enqueueJSON(protocol.MsgHelloResp, protocol.HelloResp{
-			ClientID:            c.id,
-			DaemonVersion:       d.Version,
-			SupportsLiveUpgrade: true,
-			SupportsGuardedSend: true,
+			ClientID:             c.id,
+			DaemonVersion:        d.Version,
+			SupportsLiveUpgrade:  true,
+			SupportsGuardedSend:  true,
+			SupportsListClients:  true,
+			SupportsSessionState: true,
 		})
 
 	case protocol.MsgListReq:
 		c.enqueueJSON(protocol.MsgListResp, protocol.ListResp{
 			Sessions: d.listSessions(),
+		})
+
+	case protocol.MsgListClientsReq:
+		c.enqueueJSON(protocol.MsgListClientsResp, protocol.ListClientsResp{
+			Clients: d.listClients(),
 		})
 
 	case protocol.MsgCreateReq:
@@ -869,6 +902,26 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			return
 		}
 		d.handleUpgradeDaemonReq(c, req)
+
+	case protocol.MsgSetStateReq:
+		var req protocol.SetStateReq
+		if err := protocol.DecodeJSON(frame.Payload, &req); err != nil {
+			c.enqueueJSON(protocol.MsgSetStateResp, protocol.SetStateResp{Error: err.Error()})
+			return
+		}
+		sess := d.findSession(req.Target)
+		if sess == nil {
+			c.enqueueJSON(protocol.MsgSetStateResp, protocol.SetStateResp{
+				Error: fmt.Sprintf("session %q not found", req.Target),
+			})
+			return
+		}
+		info, err := sess.SetState(req.State, req.Message, req.ClearOnInput)
+		if err != nil {
+			c.enqueueJSON(protocol.MsgSetStateResp, protocol.SetStateResp{Error: err.Error()})
+			return
+		}
+		c.enqueueJSON(protocol.MsgSetStateResp, protocol.SetStateResp{Session: info})
 	}
 }
 
@@ -916,14 +969,26 @@ type ClientConn struct {
 	id   string
 	conn net.Conn
 
-	stateMu        sync.Mutex
-	sess           *Session
-	splitSessions  map[string]*Session
-	followed       *Session
-	interactive    bool
-	size           protocol.WinSize
-	lastAct        time.Time
-	outerKittyUsed bool
+	stateMu            sync.Mutex
+	sess               *Session
+	splitSessions      map[string]*Session
+	splitSessionIDs    []string
+	splitSessionNames  map[string]string
+	focusedSessionID   string
+	focusedSessionName string
+	followed           *Session
+	interactive        bool
+	pid                int
+	ppid               int
+	terminalPID        int
+	terminalName       string
+	tty                string
+	window             protocol.WindowInfo
+	windowTitleEnabled bool
+	outerTitle         string
+	size               protocol.WinSize
+	lastAct            time.Time
+	outerKittyUsed     bool
 
 	compMu sync.Mutex
 	comp   *splitCompositor
@@ -947,12 +1012,146 @@ func newClientConn(id string, conn net.Conn) *ClientConn {
 	return c
 }
 
-func (c *ClientConn) setHello(req protocol.HelloReq) {
+func (c *ClientConn) setHello(req protocol.HelloReq, fallbackPID int) {
 	c.stateMu.Lock()
 	c.interactive = req.Interactive
 	c.size = req.Size
+	pid := req.PID
+	if pid <= 0 {
+		pid = fallbackPID
+	}
+	c.pid = pid
+	c.ppid = req.PPID
+	c.terminalPID = req.TerminalPID
+	c.terminalName = req.TerminalName
+	c.tty = req.TTY
+	c.windowTitleEnabled = req.WindowTitle
+
+	var win protocol.WindowInfo
+	if req.Window != nil {
+		if cp := req.Window.Clone(); cp != nil {
+			win = *cp
+		}
+	}
+	if win.Term == "" {
+		win.Term = req.Term
+	}
+	if win.TermProgram == "" {
+		win.TermProgram = req.TermProgram
+	}
+	c.window = win
 	c.lastAct = time.Now()
 	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) updateOuterTitleLocked(sessionName, innerTitle string) {
+	if c.windowTitleEnabled {
+		c.outerTitle = protocol.FormatWindowTitle(sessionName, innerTitle)
+	} else {
+		c.outerTitle = innerTitle
+	}
+}
+
+func (c *ClientConn) setAttachedSessionMeta(sessionID, sessionName, innerTitle string) {
+	c.stateMu.Lock()
+	c.focusedSessionID = sessionID
+	c.focusedSessionName = sessionName
+	c.updateOuterTitleLocked(sessionName, innerTitle)
+	c.lastAct = time.Now()
+	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) setOuterTitle(title string) {
+	c.stateMu.Lock()
+	c.outerTitle = title
+	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) onSessionRenamed(sessionID, newName string) {
+	c.stateMu.Lock()
+	if c.splitSessionNames != nil {
+		if _, ok := c.splitSessionNames[sessionID]; ok {
+			c.splitSessionNames[sessionID] = newName
+		}
+	}
+	if c.focusedSessionID == sessionID {
+		c.focusedSessionName = newName
+	}
+	c.stateMu.Unlock()
+}
+
+// infoSnapshot returns a deep-copied ClientInfo snapshot while holding only
+// c.stateMu (a strict leaf lock) so it is safe to call from Session.infoLocked.
+func (c *ClientConn) infoSnapshot() *protocol.ClientInfo {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+
+	win := c.window.Clone()
+	if win == nil {
+		win = &protocol.WindowInfo{}
+	}
+	if c.size.Rows > 0 {
+		win.Rows = int(c.size.Rows)
+	}
+	if c.size.Cols > 0 {
+		win.Cols = int(c.size.Cols)
+	}
+	if c.size.XPixel > 0 {
+		win.XPixel = int(c.size.XPixel)
+	}
+	if c.size.YPixel > 0 {
+		win.YPixel = int(c.size.YPixel)
+	}
+	if c.outerTitle != "" {
+		win.Title = c.outerTitle
+	}
+	if win.IsZero() {
+		win = nil
+	}
+
+	var sessionIDs []string
+	var sessionNames []string
+	split := false
+	if len(c.splitSessionIDs) > 0 {
+		split = len(c.splitSessionIDs) > 1
+		sessionIDs = make([]string, len(c.splitSessionIDs))
+		sessionNames = make([]string, len(c.splitSessionIDs))
+		for i, id := range c.splitSessionIDs {
+			sessionIDs[i] = id
+			sessionNames[i] = c.splitSessionNames[id]
+		}
+	} else if c.sess != nil {
+		sid := c.focusedSessionID
+		if sid == "" {
+			sid = c.sess.id
+		}
+		sessionIDs = []string{sid}
+		if c.focusedSessionName != "" {
+			sessionNames = []string{c.focusedSessionName}
+		}
+	}
+
+	focusedID := c.focusedSessionID
+	if focusedID == "" && c.sess != nil {
+		focusedID = c.sess.id
+	}
+
+	return &protocol.ClientInfo{
+		ID:               c.id,
+		PID:              c.pid,
+		PPID:             c.ppid,
+		TerminalPID:      c.terminalPID,
+		TerminalName:     c.terminalName,
+		TTY:              c.tty,
+		Window:           win,
+		SessionID:        focusedID,
+		SessionName:      c.focusedSessionName,
+		Split:            split,
+		SessionIDs:       sessionIDs,
+		SessionNames:     sessionNames,
+		FocusedSessionID: focusedID,
+		LastActiveAt:     c.lastAct,
+	}
 }
 
 func (c *ClientConn) isInteractive() bool {
@@ -1013,6 +1212,11 @@ func (c *ClientConn) clearSession(s *Session) {
 	c.stateMu.Lock()
 	if c.sess == s {
 		c.sess = nil
+		if len(c.splitSessions) == 0 {
+			c.focusedSessionID = ""
+			c.focusedSessionName = ""
+			c.outerTitle = ""
+		}
 	}
 	c.stateMu.Unlock()
 }
@@ -1020,6 +1224,34 @@ func (c *ClientConn) clearSession(s *Session) {
 func (c *ClientConn) setSplitSessions(m map[string]*Session) {
 	c.stateMu.Lock()
 	c.splitSessions = m
+	if len(m) == 0 {
+		c.splitSessionIDs = nil
+		c.splitSessionNames = nil
+		if c.sess == nil {
+			c.focusedSessionID = ""
+			c.focusedSessionName = ""
+			c.outerTitle = ""
+		}
+	}
+	c.lastAct = time.Now()
+	c.stateMu.Unlock()
+}
+
+func (c *ClientConn) setSplitState(m map[string]*Session, ids []string, names map[string]string, focusedID, focusedName, focusedInnerTitle string) {
+	c.stateMu.Lock()
+	c.splitSessions = m
+	c.splitSessionIDs = append([]string(nil), ids...)
+	if len(names) > 0 {
+		c.splitSessionNames = make(map[string]string, len(names))
+		for k, v := range names {
+			c.splitSessionNames[k] = v
+		}
+	} else {
+		c.splitSessionNames = nil
+	}
+	c.focusedSessionID = focusedID
+	c.focusedSessionName = focusedName
+	c.updateOuterTitleLocked(focusedName, focusedInnerTitle)
 	c.lastAct = time.Now()
 	c.stateMu.Unlock()
 }
@@ -1031,6 +1263,23 @@ func (c *ClientConn) clearSplitSession(s *Session) {
 	c.stateMu.Lock()
 	if cur, ok := c.splitSessions[s.id]; ok && cur == s {
 		delete(c.splitSessions, s.id)
+		delete(c.splitSessionNames, s.id)
+		if len(c.splitSessionIDs) > 0 {
+			filtered := c.splitSessionIDs[:0]
+			for _, id := range c.splitSessionIDs {
+				if id != s.id {
+					filtered = append(filtered, id)
+				}
+			}
+			c.splitSessionIDs = filtered
+		}
+		if c.focusedSessionID == s.id {
+			c.focusedSessionID = ""
+			c.focusedSessionName = ""
+			if len(c.splitSessions) == 0 && c.sess == nil {
+				c.outerTitle = ""
+			}
+		}
 	}
 	c.stateMu.Unlock()
 }

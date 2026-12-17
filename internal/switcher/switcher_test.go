@@ -1178,3 +1178,52 @@ func TestSwitcherHeaderShowsDaemonVersion(t *testing.T) {
 		t.Fatalf("older daemon header unexpected:\n%s", got)
 	}
 }
+
+func TestSwitcherRendersSessionStateBadgesAndLiveRefresh(t *testing.T) {
+	curSessions := []protocol.SessionInfo{
+		{ID: "s1", Name: "agent-a", FgCommand: "claude", State: protocol.SessionStateNeedsInput, StateMessage: "Approve Bash"},
+		{ID: "s2", Name: "agent-b", FgCommand: "claude", State: protocol.SessionStateWorking},
+		{ID: "s3", Name: "agent-c", FgCommand: "claude", State: protocol.SessionStateIdle},
+	}
+
+	var out bytes.Buffer
+	st := &state{
+		cfg: Config{
+			Rows: 24,
+			Cols: 120,
+			Out:  &out,
+			Callbacks: Callbacks{
+				ListSessions: func() ([]protocol.SessionInfo, error) {
+					cp := make([]protocol.SessionInfo, len(curSessions))
+					copy(cp, curSessions)
+					return cp, nil
+				},
+			},
+		},
+		rows:         24,
+		cols:         120,
+		previewCache: make(map[string]previewCacheEntry),
+	}
+	st.reloadSessions()
+	st.rebuildEntries()
+	st.render()
+
+	frame := out.String()
+	for _, want := range []string{"! input", "Approve Bash", "working", "idle", "! needs input: Approve Bash"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("expected %q in rendered switcher frame:\n%s", want, frame)
+		}
+	}
+
+	// Updating state via hook must trigger liveRefresh!
+	curSessions[0].State = protocol.SessionStateWorking
+	curSessions[0].StateMessage = ""
+	if !st.liveRefresh() {
+		t.Fatalf("expected liveRefresh() to detect state transition")
+	}
+	out.Reset()
+	st.render()
+	if strings.Contains(out.String(), "! needs input") {
+		t.Fatalf("expected cleared needs_input badge after liveRefresh, got:\n%s", out.String())
+	}
+}

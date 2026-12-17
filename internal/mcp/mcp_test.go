@@ -237,14 +237,16 @@ func TestMCPEndToEnd(t *testing.T) {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
 	wantTools := map[string]bool{
-		"list_sessions":   false,
-		"create_session":  false,
-		"capture_session": false,
-		"send_input":      false,
-		"switch_session":  false,
-		"wait_session":    false,
-		"rename_session":  false,
-		"kill_session":    false,
+		"list_sessions":     false,
+		"set_session_state": false,
+		"list_clients":      false,
+		"create_session":    false,
+		"capture_session":   false,
+		"send_input":        false,
+		"switch_session":    false,
+		"wait_session":      false,
+		"rename_session":    false,
+		"kill_session":      false,
 	}
 	for _, td := range toolsList.Tools {
 		if _, ok := wantTools[td.Name]; ok {
@@ -439,18 +441,117 @@ func TestMCPEndToEnd(t *testing.T) {
 		t.Fatalf("expected single session 'api', got %+v", sessions)
 	}
 
-	// 14. switch_session triggers active interactive client
+	// 13b. set_session_state + filtered list_sessions
+	setStRes := h.callTool("set_session_state", map[string]any{
+		"target":         "api",
+		"state":          "needs-input",
+		"message":        "Approve Bash command",
+		"clear_on_input": true,
+	})
+	if setStRes.IsError {
+		t.Fatalf("set_session_state error: %+v", setStRes)
+	}
+	var stSess protocol.SessionInfo
+	if err := json.Unmarshal([]byte(setStRes.Content[0].Text), &stSess); err != nil {
+		t.Fatalf("unmarshal set_session_state: %v", err)
+	}
+	if stSess.State != protocol.SessionStateNeedsInput || stSess.StateMessage != "Approve Bash command" || !stSess.ClearOnInput {
+		t.Fatalf("unexpected set_session_state payload: %+v", stSess)
+	}
+
+	filteredNeeds := h.callTool("list_sessions", map[string]any{"state": "needs_input"})
+	if filteredNeeds.IsError {
+		t.Fatalf("list_sessions(needs_input) error: %+v", filteredNeeds)
+	}
+	if err := json.Unmarshal([]byte(filteredNeeds.Content[0].Text), &sessions); err != nil {
+		t.Fatalf("unmarshal filtered list_sessions: %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].Name != "api" || sessions[0].State != protocol.SessionStateNeedsInput {
+		t.Fatalf("expected 1 needs_input session, got %+v", sessions)
+	}
+
+	filteredWorking := h.callTool("list_sessions", map[string]any{"state": "working"})
+	if filteredWorking.IsError {
+		t.Fatalf("list_sessions(working) error: %+v", filteredWorking)
+	}
+	if err := json.Unmarshal([]byte(filteredWorking.Content[0].Text), &sessions); err != nil {
+		t.Fatalf("unmarshal filtered working sessions: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 working sessions, got %+v", sessions)
+	}
+
+	clearStRes := h.callTool("set_session_state", map[string]any{
+		"target": "api",
+		"state":  "clear",
+	})
+	if clearStRes.IsError {
+		t.Fatalf("set_session_state(clear) error: %+v", clearStRes)
+	}
+	var clearedSess protocol.SessionInfo
+	if err := json.Unmarshal([]byte(clearStRes.Content[0].Text), &clearedSess); err != nil {
+		t.Fatalf("unmarshal set_session_state(clear): %v", err)
+	}
+	if clearedSess.State != "" || clearedSess.StateMessage != "" || clearedSess.ClearOnInput {
+		t.Fatalf("expected cleared session state, got %+v", clearedSess)
+	}
+
+	// 14. switch_session triggers active interactive client & list_clients / list_sessions expose PID + window metadata
 	interactiveClient, err := client.Dial(sock, nil)
 	if err != nil {
 		t.Fatalf("dial interactive client: %v", err)
 	}
 	defer interactiveClient.Close()
 	if _, err := interactiveClient.Hello(protocol.HelloReq{
-		Size:        protocol.WinSize{Rows: 24, Cols: 80},
-		Term:        "xterm-256color",
+		PID:          31337,
+		PPID:         31300,
+		TerminalPID:  31000,
+		TerminalName: "kitty",
+		TTY:          "/dev/pts/42",
+		WindowTitle:  true,
+		Size:         protocol.WinSize{Rows: 24, Cols: 80},
+		Term:         "xterm-kitty",
+		TermProgram:  "kitty",
+		Window: &protocol.WindowInfo{
+			WindowID: "998877",
+			Env:      map[string]string{"KITTY_WINDOW_ID": "12"},
+		},
 		Interactive: true,
 	}); err != nil {
 		t.Fatalf("interactive hello: %v", err)
+	}
+	if _, err := interactiveClient.Attach(protocol.AttachReq{
+		Target: renamed.ID,
+		Size:   protocol.WinSize{Rows: 24, Cols: 80},
+	}); err != nil {
+		t.Fatalf("interactive attach: %v", err)
+	}
+
+	lcRes := h.callTool("list_clients", nil)
+	if lcRes.IsError {
+		t.Fatalf("list_clients error: %+v", lcRes)
+	}
+	var mcpClients []protocol.ClientInfo
+	if err := json.Unmarshal([]byte(lcRes.Content[0].Text), &mcpClients); err != nil {
+		t.Fatalf("unmarshal list_clients: %v", err)
+	}
+	if len(mcpClients) != 1 || mcpClients[0].PID != 31337 || mcpClients[0].TerminalPID != 31000 ||
+		mcpClients[0].TTY != "/dev/pts/42" || mcpClients[0].Window == nil ||
+		mcpClients[0].Window.WindowID != "998877" || mcpClients[0].Window.Env["KITTY_WINDOW_ID"] != "12" {
+		t.Fatalf("unexpected list_clients result: %+v", mcpClients)
+	}
+
+	lsAttached := h.callTool("list_sessions", nil)
+	if lsAttached.IsError {
+		t.Fatalf("list_sessions (attached) error: %+v", lsAttached)
+	}
+	if err := json.Unmarshal([]byte(lsAttached.Content[0].Text), &sessions); err != nil {
+		t.Fatalf("unmarshal list_sessions (attached): %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].FgPID <= 0 || sessions[0].Client == nil ||
+		sessions[0].Client.PID != 31337 || sessions[0].Client.Window == nil ||
+		sessions[0].Client.Window.WindowID != "998877" {
+		t.Fatalf("expected fg_pid and attached client/window metadata on list_sessions, got %+v", sessions)
 	}
 
 	swRes := h.callTool("switch_session", map[string]any{
@@ -531,9 +632,13 @@ func TestMCPProtocolErrors(t *testing.T) {
 		t.Fatalf("expected isError=true for wait_session without conditions")
 	}
 
-	// Tool error: list_sessions when daemon not running still succeeds with []
+	// Tool error: list_sessions and list_clients when daemon not running still succeed with []
 	lsNoDaemon := h.callTool("list_sessions", nil)
 	if lsNoDaemon.IsError || strings.TrimSpace(lsNoDaemon.Content[0].Text) != "[]" {
 		t.Fatalf("expected [] when daemon not running, got %+v", lsNoDaemon)
+	}
+	lcNoDaemon := h.callTool("list_clients", nil)
+	if lcNoDaemon.IsError || strings.TrimSpace(lcNoDaemon.Content[0].Text) != "[]" {
+		t.Fatalf("expected [] from list_clients when daemon not running, got %+v", lcNoDaemon)
 	}
 }

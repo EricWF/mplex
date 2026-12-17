@@ -11,8 +11,8 @@ import (
 )
 
 // inspectForegroundProc queries the PTY master fd for its current foreground
-// process group leader and reads its command name and working directory from /proc.
-func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgCmd string, cwd string) {
+// process group leader and reads its PID, command name, and working directory from /proc.
+func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgPID int, fgCmd string, cwd string) {
 	pid := fallbackPID
 	if ptmx != nil {
 		if raw, err := ptmx.SyscallConn(); err == nil {
@@ -24,7 +24,7 @@ func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgCmd string, cwd st
 		}
 	}
 	if pid <= 0 {
-		return "", ""
+		return 0, "", ""
 	}
 
 	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
@@ -33,5 +33,5 @@ func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgCmd string, cwd st
 	if link, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid)); err == nil {
 		cwd = link
 	}
-	return fgCmd, cwd
+	return pid, fgCmd, cwd
 }

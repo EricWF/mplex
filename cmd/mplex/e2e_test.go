@@ -3110,3 +3110,413 @@ func TestGenerationAndGuardedSendEndToEnd(t *testing.T) {
 		t.Fatalf("older daemon received %d send frames; expected 0", got)
 	}
 }
+
+func TestClientWindowAndPIDInfoEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "mplex")
+	sock := shortTempSock(t)
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	defer func() {
+		_ = exec.Command(bin, "--socket", sock, "kill", "--all").Run()
+	}()
+
+	cleanBaseEnv := func(extra ...string) []string {
+		out := make([]string, 0, len(os.Environ())+len(extra))
+		skip := map[string]bool{
+			"MPLEX_SESSION": true, "MPLEX_SESSION_ID": true, "MPLEX_SOCKET": true,
+			"MPLEX_CONFIG": true, "MPLEX_WINDOW_TITLE": true,
+			"WINDOWID": true, "DISPLAY": true, "WAYLAND_DISPLAY": true,
+			"XDG_SESSION_TYPE": true, "XDG_CURRENT_DESKTOP": true,
+			"TERM_PROGRAM": true, "TERM_PROGRAM_VERSION": true, "__CFBundleIdentifier": true,
+			"KITTY_WINDOW_ID": true, "WEZTERM_PANE": true, "ITERM_SESSION_ID": true,
+			"HYPRLAND_INSTANCE_SIGNATURE": true,
+		}
+		for _, kv := range os.Environ() {
+			if k, _, ok := strings.Cut(kv, "="); ok && skip[k] {
+				continue
+			}
+			out = append(out, kv)
+		}
+		out = append(out,
+			"MPLEX_NO_UPDATE_CHECK=1",
+			"MPLEX_CONFIG="+filepath.Join(tmp, "missing-config.toml"),
+			"SHELL=/bin/sh",
+			"TERM=xterm-256color",
+		)
+		return append(out, extra...)
+	}
+
+	runCLI := func(args ...string) (string, error) {
+		cmd := exec.Command(bin, append([]string{"--socket", sock}, args...)...)
+		cmd.Env = cleanBaseEnv()
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// `mplex clients --json` with no daemon returns [].
+	if out, err := runCLI("clients", "--json"); err != nil || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("expected [] from mplex clients --json with no daemon, got err=%v out=%q", err, out)
+	}
+
+	// Launch two independent interactive windows with distinct window/terminal env metadata.
+	launchWin := func(sessionName string, extraEnv ...string) (*exec.Cmd, *os.File, chan error) {
+		cmd := exec.Command(bin, "--socket", sock, sessionName)
+		cmd.Env = cleanBaseEnv(extraEnv...)
+		ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 30, Cols: 100, X: 1000, Y: 600})
+		if err != nil {
+			t.Fatalf("pty.StartWithSize(%s): %v", sessionName, err)
+		}
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				if _, err := ptmx.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+		doneCh := make(chan error, 1)
+		go func() { doneCh <- cmd.Wait() }()
+		t.Cleanup(func() {
+			_ = ptmx.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
+		return cmd, ptmx, doneCh
+	}
+
+	cmd1, _, _ := launchWin("win-alpha",
+		"WINDOWID=11111111",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-1",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=Hyprland",
+		"TERM_PROGRAM=ghostty",
+		"TERM_PROGRAM_VERSION=1.1.3",
+		"HYPRLAND_INSTANCE_SIGNATURE=hypr-sig-1",
+	)
+	waitSessionAttached(t, bin, sock, "win-alpha")
+
+	cmd2, _, _ := launchWin("win-beta",
+		"WINDOWID=22222222",
+		"TERM_PROGRAM=kitty",
+		"KITTY_WINDOW_ID=9",
+		"__CFBundleIdentifier=net.kovidgoyal.kitty",
+	)
+	waitSessionAttached(t, bin, sock, "win-beta")
+
+	// 1. Verify `mplex list --json` exposes pid, fg_pid, and live client PID/TTY/window info for each session.
+	listJSON, err := runCLI("list", "--json")
+	if err != nil {
+		t.Fatalf("mplex list --json failed: %v\n%s", err, listJSON)
+	}
+	var sessions []protocol.SessionInfo
+	if err := json.Unmarshal([]byte(listJSON), &sessions); err != nil {
+		t.Fatalf("unmarshal list --json: %v\n%s", err, listJSON)
+	}
+	byName := make(map[string]protocol.SessionInfo, len(sessions))
+	for _, s := range sessions {
+		byName[s.Name] = s
+	}
+
+	alpha, ok := byName["win-alpha"]
+	if !ok {
+		t.Fatalf("win-alpha missing from list --json: %+v", sessions)
+	}
+	if alpha.PID <= 0 || alpha.FgPID <= 0 {
+		t.Fatalf("win-alpha missing PID/FgPID: pid=%d fg_pid=%d", alpha.PID, alpha.FgPID)
+	}
+	if alpha.Client == nil {
+		t.Fatalf("win-alpha missing Client info")
+	}
+	if alpha.Client.PID != cmd1.Process.Pid {
+		t.Fatalf("win-alpha client.pid = %d, want %d", alpha.Client.PID, cmd1.Process.Pid)
+	}
+	if !strings.HasPrefix(alpha.Client.TTY, "/dev/") {
+		t.Fatalf("win-alpha client.tty = %q, want /dev/...", alpha.Client.TTY)
+	}
+	if alpha.Client.Window == nil ||
+		alpha.Client.Window.WindowID != "11111111" ||
+		alpha.Client.Window.Display != ":0" ||
+		alpha.Client.Window.WaylandDisplay != "wayland-1" ||
+		alpha.Client.Window.Desktop != "Hyprland" ||
+		alpha.Client.Window.TermProgram != "ghostty" ||
+		alpha.Client.Window.Env["HYPRLAND_INSTANCE_SIGNATURE"] != "hypr-sig-1" ||
+		!strings.Contains(alpha.Client.Window.Title, "[win-alpha]") {
+		t.Fatalf("unexpected win-alpha client.window: %+v", alpha.Client.Window)
+	}
+
+	beta, ok := byName["win-beta"]
+	if !ok {
+		t.Fatalf("win-beta missing from list --json: %+v", sessions)
+	}
+	if beta.Client == nil || beta.Client.PID != cmd2.Process.Pid ||
+		beta.Client.Window == nil || beta.Client.Window.WindowID != "22222222" ||
+		beta.Client.Window.BundleID != "net.kovidgoyal.kitty" ||
+		beta.Client.Window.Env["KITTY_WINDOW_ID"] != "9" {
+		t.Fatalf("unexpected win-beta client info: %+v", beta.Client)
+	}
+	if alpha.Client.TTY == beta.Client.TTY {
+		t.Fatalf("expected distinct TTY paths for two windows, both got %q", alpha.Client.TTY)
+	}
+
+	// 2. Verify `mplex clients --json` returns both interactive windows cleanly.
+	clientsJSON, err := runCLI("clients", "--json")
+	if err != nil {
+		t.Fatalf("mplex clients --json failed: %v\n%s", err, clientsJSON)
+	}
+	var clients []protocol.ClientInfo
+	if err := json.Unmarshal([]byte(clientsJSON), &clients); err != nil {
+		t.Fatalf("unmarshal clients --json: %v\n%s", err, clientsJSON)
+	}
+	if len(clients) != 2 {
+		t.Fatalf("expected 2 clients in mplex clients --json, got %d: %+v", len(clients), clients)
+	}
+
+	// 3. Verify human-readable `mplex list --wide` and `mplex clients` tables contain PID and window columns.
+	wideOut, err := runCLI("list", "--wide")
+	if err != nil {
+		t.Fatalf("mplex list --wide failed: %v\n%s", err, wideOut)
+	}
+	for _, needle := range []string{"FG_PID", "CLIENT_PID", "WINDOW", "11111111", "22222222", strconv.Itoa(cmd1.Process.Pid)} {
+		if !strings.Contains(wideOut, needle) {
+			t.Fatalf("expected %q in mplex list --wide output:\n%s", needle, wideOut)
+		}
+	}
+
+	clientsTable, err := runCLI("clients")
+	if err != nil {
+		t.Fatalf("mplex clients failed: %v\n%s", err, clientsTable)
+	}
+	for _, needle := range []string{"CLIENT", "TERM_PID", "WINDOW", "11111111", "22222222", "win-alpha", "win-beta"} {
+		if !strings.Contains(clientsTable, needle) {
+			t.Fatalf("expected %q in mplex clients output:\n%s", needle, clientsTable)
+		}
+	}
+
+	// 4. Verify `mplex status --json` run inside win-alpha includes session.client window metadata.
+	statusCmd := exec.Command(bin, "--socket", sock, "status", "--json")
+	statusCmd.Env = cleanBaseEnv(
+		"MPLEX_SESSION=win-alpha",
+		"MPLEX_SESSION_ID="+alpha.ID,
+		"MPLEX_SOCKET="+sock,
+	)
+	statusOut, err := statusCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("mplex status --json failed: %v\n%s", err, statusOut)
+	}
+	var stRes statusResult
+	if err := json.Unmarshal(statusOut, &stRes); err != nil {
+		t.Fatalf("unmarshal status --json: %v\n%s", err, statusOut)
+	}
+	if !stRes.InSession || stRes.Session == nil || stRes.Session.Client == nil ||
+		stRes.Session.Client.PID != cmd1.Process.Pid ||
+		stRes.Session.Client.Window == nil || stRes.Session.Client.Window.WindowID != "11111111" {
+		t.Fatalf("unexpected status --json client/window info: %+v", stRes)
+	}
+}
+
+func TestSessionStateCLIAndHooksEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "mplex")
+	sock := shortTempSock(t)
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	defer func() {
+		_ = exec.Command(bin, "--socket", sock, "kill", "--all").Run()
+	}()
+
+	cleanEnv := func(extra ...string) []string {
+		out := make([]string, 0, len(os.Environ())+len(extra))
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "MPLEX_SESSION=") ||
+				strings.HasPrefix(kv, "MPLEX_SESSION_ID=") ||
+				strings.HasPrefix(kv, "MPLEX_SOCKET=") ||
+				strings.HasPrefix(kv, "MPLEX_CONFIG=") {
+				continue
+			}
+			out = append(out, kv)
+		}
+		out = append(out,
+			"MPLEX_NO_UPDATE_CHECK=1",
+			"MPLEX_CONFIG="+filepath.Join(tmp, "missing-config.toml"),
+			"SHELL=/bin/sh",
+			"TERM=xterm-256color",
+		)
+		return append(out, extra...)
+	}
+
+	runCLI := func(env []string, args ...string) (string, error) {
+		cmd := exec.Command(bin, append([]string{"--socket", sock}, args...)...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// 1. Outside mplex: `mplex state working -q` must exit 0 silently (safe for global Claude Code hooks),
+	//    while without -q it must error, and invalid state names must error even with -q.
+	if out, err := runCLI(cleanEnv(), "state", "working", "-q"); err != nil || strings.TrimSpace(out) != "" {
+		t.Fatalf("expected silent exit 0 outside mplex with -q, got err=%v out=%q", err, out)
+	}
+	if _, err := runCLI(cleanEnv(), "state", "working"); err == nil {
+		t.Fatalf("expected error outside mplex without -q")
+	}
+	if _, err := runCLI(cleanEnv(), "state", "not-a-state", "-q"); err == nil {
+		t.Fatalf("expected error for invalid state even with -q")
+	}
+
+	// 2. Start an interactive session (simulating Claude Code running inside mplex).
+	winCmd := exec.Command(bin, "--socket", sock, "claude-dev")
+	winCmd.Env = cleanEnv()
+	ptmx, err := pty.StartWithSize(winCmd, &pty.Winsize{Rows: 24, Cols: 90})
+	if err != nil {
+		t.Fatalf("pty.StartWithSize: %v", err)
+	}
+	defer func() {
+		_ = ptmx.Close()
+		if winCmd.Process != nil {
+			_ = winCmd.Process.Kill()
+		}
+	}()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, err := ptmx.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	waitSessionAttached(t, bin, sock, "claude-dev")
+
+	// Also create a second detached session to verify `mplex list --state` filtering.
+	if out, err := runCLI(cleanEnv(), "new", "bg-worker", "-d", "--", "/bin/sh"); err != nil {
+		t.Fatalf("mplex new bg-worker: %v\n%s", err, out)
+	}
+
+	// Look up claude-dev's session ID.
+	listOut, err := runCLI(cleanEnv(), "list", "--json")
+	if err != nil {
+		t.Fatalf("list --json: %v\n%s", err, listOut)
+	}
+	var sessions []protocol.SessionInfo
+	if err := json.Unmarshal([]byte(listOut), &sessions); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	var claudeID string
+	for _, s := range sessions {
+		if s.Name == "claude-dev" {
+			claudeID = s.ID
+		}
+	}
+	if claudeID == "" {
+		t.Fatalf("claude-dev not found in %+v", sessions)
+	}
+	hookEnv := cleanEnv(
+		"MPLEX_SESSION=claude-dev",
+		"MPLEX_SESSION_ID="+claudeID,
+		"MPLEX_SOCKET="+sock,
+	)
+
+	// 3. Simulate Claude Code hooks using only $MPLEX_SESSION_ID + -q!
+	if out, err := runCLI(hookEnv, "state", "working", "-q"); err != nil || out != "" {
+		t.Fatalf("hook working failed: err=%v out=%q", err, out)
+	}
+	if out, err := runCLI(hookEnv, "state"); err != nil || strings.TrimSpace(out) != "working" {
+		t.Fatalf("mplex state inspect = %q (err=%v), want 'working'", out, err)
+	}
+
+	if out, err := runCLI(hookEnv, "state", "needs-input", "-m", "Approve Bash", "--clear-on-input", "-q"); err != nil || out != "" {
+		t.Fatalf("hook needs-input failed: err=%v out=%q", err, out)
+	}
+
+	// Filter via `mplex list --state needs_input --json` -> returns only claude-dev.
+	filteredJSON, err := runCLI(cleanEnv(), "list", "--state", "needs_input", "--json")
+	if err != nil {
+		t.Fatalf("list --state needs_input --json: %v\n%s", err, filteredJSON)
+	}
+	var needs []protocol.SessionInfo
+	if err := json.Unmarshal([]byte(filteredJSON), &needs); err != nil {
+		t.Fatalf("unmarshal filtered list: %v", err)
+	}
+	if len(needs) != 1 || needs[0].Name != "claude-dev" ||
+		needs[0].State != protocol.SessionStateNeedsInput ||
+		needs[0].StateMessage != "Approve Bash" || !needs[0].ClearOnInput {
+		t.Fatalf("unexpected filtered needs_input list: %+v", needs)
+	}
+
+	// Human-readable `mplex list` and `mplex list --wide` include STATUS and MESSAGE.
+	wideOut, err := runCLI(cleanEnv(), "list", "--wide")
+	if err != nil {
+		t.Fatalf("list --wide: %v\n%s", err, wideOut)
+	}
+	for _, needle := range []string{"STATUS", "MESSAGE", "needs_input", "Approve Bash"} {
+		if !strings.Contains(wideOut, needle) {
+			t.Fatalf("expected %q in list --wide output:\n%s", needle, wideOut)
+		}
+	}
+
+	// 4. Live daemon reload MUST preserve session state, message, and clear_on_input!
+	if out, err := runCLI(cleanEnv(), "reload", "--binary", bin, "--json"); err != nil {
+		t.Fatalf("mplex reload failed: %v\n%s", err, out)
+	}
+	waitSessionAttached(t, bin, sock, "claude-dev")
+	afterReloadJSON, err := runCLI(cleanEnv(), "list", "--state", "needs_input", "--json")
+	if err != nil {
+		t.Fatalf("list after reload: %v\n%s", err, afterReloadJSON)
+	}
+	var afterReload []protocol.SessionInfo
+	if err := json.Unmarshal([]byte(afterReloadJSON), &afterReload); err != nil {
+		t.Fatalf("unmarshal after reload: %v", err)
+	}
+	if len(afterReload) != 1 || afterReload[0].State != protocol.SessionStateNeedsInput ||
+		afterReload[0].StateMessage != "Approve Bash" || !afterReload[0].ClearOnInput {
+		t.Fatalf("state lost across live daemon reload: %+v", afterReload)
+	}
+
+	// 5. Typing into the interactive PTY auto-dismisses needs_input (because --clear-on-input was set)!
+	if _, err := ptmx.Write([]byte("y\n")); err != nil {
+		t.Fatalf("write human input to PTY: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := runCLI(cleanEnv(), "list", "--state", "needs_input", "--json")
+		if err == nil && strings.TrimSpace(out) == "[]" {
+			goto cleared
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for human keypress to auto-clear needs_input")
+
+cleared:
+	// 6. Explicit targeting from outside via `--session` and positional session arg.
+	idleOut, err := runCLI(cleanEnv(), "state", "idle", "-s", "bg-worker", "-m", "Ready", "--json")
+	if err != nil {
+		t.Fatalf("state idle -s bg-worker: %v\n%s", err, idleOut)
+	}
+	var bgSess protocol.SessionInfo
+	if err := json.Unmarshal([]byte(idleOut), &bgSess); err != nil {
+		t.Fatalf("unmarshal idleOut: %v", err)
+	}
+	if bgSess.Name != "bg-worker" || bgSess.State != protocol.SessionStateIdle || bgSess.StateMessage != "Ready" {
+		t.Fatalf("unexpected bg-worker idle state: %+v", bgSess)
+	}
+
+	clearOut, err := runCLI(cleanEnv(), "state", "clear", "bg-worker", "--json")
+	if err != nil {
+		t.Fatalf("state clear bg-worker: %v\n%s", err, clearOut)
+	}
+	var clearedBG protocol.SessionInfo
+	if err := json.Unmarshal([]byte(clearOut), &clearedBG); err != nil {
+		t.Fatalf("unmarshal clearOut: %v", err)
+	}
+	if clearedBG.State != "" || clearedBG.StateMessage != "" {
+		t.Fatalf("expected cleared bg-worker state, got %+v", clearedBG)
+	}
+}

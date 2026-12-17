@@ -18,7 +18,48 @@ func (s *Server) toolDefinitions() []ToolDef {
 	return []ToolDef{
 		{
 			Name:        "list_sessions",
-			Description: "List all active mplex terminal sessions with their metadata (id, name, cwd, fg_command, attached status, scrollback lines, generation, last_active_at).",
+			Description: "List all active mplex terminal sessions with their metadata (id, name, pid, fg_pid, fg_command, cwd, title, state, state_message, state_updated_at, clear_on_input, attached status, attached client PID/TTY/window info, scrollback lines, generation, last_active_at).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"state": map[string]any{
+						"type":        "string",
+						"description": "Optional filter by session state (\"working\", \"needs_input\", \"idle\", or \"clear\"/\"none\" for unset).",
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "set_session_state",
+			Description: "Mark or dismiss a session's agent/attention state (\"working\", \"needs_input\", \"idle\", or \"clear\") with an optional short message and optional auto-clear on human keyboard input.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target": map[string]any{
+						"type":        "string",
+						"description": "Session name or ID to update.",
+					},
+					"state": map[string]any{
+						"type":        "string",
+						"description": "Target state: \"working\", \"needs_input\" (or \"needs-input\"), \"idle\", or \"clear\" to dismiss.",
+					},
+					"message": map[string]any{
+						"type":        "string",
+						"description": "Optional short human-readable reason or detail (e.g. \"Approve Bash command\").",
+					},
+					"clear_on_input": map[string]any{
+						"type":        "boolean",
+						"description": "If true, automatically dismiss the state as soon as a human sends keyboard input to the session.",
+					},
+				},
+				"required":             []string{"target", "state"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "list_clients",
+			Description: "List all attached interactive mplex client windows with their process IDs (pid, ppid, terminal_pid, terminal_name), TTY, outer window metadata (window_id, title, term_program, bundle_id, display, wayland_display, terminal/WM env IDs), and displayed sessions.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -211,6 +252,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 	switch name {
 	case "list_sessions":
 		return s.toolListSessions(rawArgs), nil
+	case "set_session_state":
+		return s.toolSetSessionState(rawArgs), nil
+	case "list_clients":
+		return s.toolListClients(rawArgs), nil
 	case "create_session":
 		return s.toolCreateSession(rawArgs), nil
 	case "capture_session":
@@ -234,9 +279,22 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 }
 
 func (s *Server) toolListSessions(rawArgs json.RawMessage) CallToolResult {
-	var args struct{}
+	var args struct {
+		State *string `json:"state"`
+	}
 	if err := decodeParams(rawArgs, &args); err != nil {
 		return toolError(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	hasFilter := false
+	var filterState string
+	if args.State != nil && strings.TrimSpace(*args.State) != "" {
+		norm, err := protocol.NormalizeSessionState(*args.State)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		filterState = norm
+		hasFilter = true
 	}
 
 	rc, err := client.Dial(s.socketPath, nil)
@@ -249,10 +307,77 @@ func (s *Server) toolListSessions(rawArgs json.RawMessage) CallToolResult {
 	if err != nil {
 		return toolError(err.Error())
 	}
+	if hasFilter {
+		filtered := make([]protocol.SessionInfo, 0, len(sessions))
+		for _, sess := range sessions {
+			if sess.State == filterState {
+				filtered = append(filtered, sess)
+			}
+		}
+		sessions = filtered
+	}
 	if sessions == nil {
 		sessions = []protocol.SessionInfo{}
 	}
 	return toolJSON(sessions)
+}
+
+func (s *Server) toolSetSessionState(rawArgs json.RawMessage) CallToolResult {
+	var args struct {
+		Target       string `json:"target"`
+		State        string `json:"state"`
+		Message      string `json:"message"`
+		ClearOnInput bool   `json:"clear_on_input"`
+	}
+	if err := decodeParams(rawArgs, &args); err != nil {
+		return toolError(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	if strings.TrimSpace(args.Target) == "" {
+		return toolError("target is required")
+	}
+	normState, err := protocol.NormalizeSessionState(args.State)
+	if err != nil {
+		return toolError(err.Error())
+	}
+
+	rc, err := client.Dial(s.socketPath, nil)
+	if err != nil {
+		return toolError(fmt.Sprintf("daemon not running: %v", err))
+	}
+	defer rc.Close()
+
+	sess, err := rc.SetSessionState(protocol.SetStateReq{
+		Target:       args.Target,
+		State:        normState,
+		Message:      args.Message,
+		ClearOnInput: args.ClearOnInput,
+	})
+	if err != nil {
+		return toolError(err.Error())
+	}
+	return toolJSON(sess)
+}
+
+func (s *Server) toolListClients(rawArgs json.RawMessage) CallToolResult {
+	var args struct{}
+	if err := decodeParams(rawArgs, &args); err != nil {
+		return toolError(fmt.Sprintf("invalid arguments: %v", err))
+	}
+
+	rc, err := client.Dial(s.socketPath, nil)
+	if err != nil {
+		return toolJSON([]protocol.ClientInfo{})
+	}
+	defer rc.Close()
+
+	clients, err := rc.ListClients()
+	if err != nil {
+		return toolError(err.Error())
+	}
+	if clients == nil {
+		clients = []protocol.ClientInfo{}
+	}
+	return toolJSON(clients)
 }
 
 func (s *Server) toolCreateSession(rawArgs json.RawMessage) CallToolResult {

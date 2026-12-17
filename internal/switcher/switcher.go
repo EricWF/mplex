@@ -801,6 +801,8 @@ func sessionsEqualForUI(a, b []protocol.SessionInfo) bool {
 			sa.FgCommand != sb.FgCommand ||
 			sa.Cwd != sb.Cwd ||
 			sa.Title != sb.Title ||
+			sa.State != sb.State ||
+			sa.StateMessage != sb.StateMessage ||
 			sa.InAltScreen != sb.InAltScreen ||
 			sa.Attached != sb.Attached ||
 			sa.Scrollback != sb.Scrollback ||
@@ -1830,12 +1832,18 @@ func (st *state) renderListRow(buf *bytes.Buffer, e listEntry, selected bool, wi
 	// Status indicator dot
 	if s.ID == st.cfg.CurrentSessionID {
 		buf.WriteString("\x1b[32m●\x1b[0m")
+	} else if s.State == protocol.SessionStateNeedsInput {
+		buf.WriteString("\x1b[1;31m◆\x1b[0m")
 	} else if s.Attached {
 		buf.WriteString("\x1b[33m●\x1b[0m")
 	} else if s.HasBell {
 		buf.WriteString("\x1b[1;31m◆\x1b[0m")
+	} else if s.State == protocol.SessionStateWorking {
+		buf.WriteString("\x1b[1;36m◐\x1b[0m")
 	} else if s.UnreadOutput {
 		buf.WriteString("\x1b[36m●\x1b[0m")
+	} else if s.State == protocol.SessionStateIdle {
+		buf.WriteString("\x1b[32m○\x1b[0m")
 	} else {
 		buf.WriteString("\x1b[2m○\x1b[0m")
 	}
@@ -1881,23 +1889,45 @@ func (st *state) renderListRow(buf *bytes.Buffer, e listEntry, selected bool, wi
 	}
 	used += nameW
 
-	// Activity / bell badge right after session name
-	if s.HasBell && width-used >= 3 {
-		buf.WriteString(" \x1b[1;31m!\x1b[0m")
+	// Agent state / activity / bell badge right after session name
+	writeBadge := func(ansi, text string) {
+		bw := runewidth.StringWidth(text) + 1
+		if width-used < bw+1 {
+			return
+		}
+		buf.WriteByte(' ')
+		buf.WriteString(ansi)
+		buf.WriteString(text)
+		buf.WriteString("\x1b[0m")
 		if selected {
 			buf.WriteString("\x1b[48;5;237m")
 		}
-		used += 2
-	} else if s.UnreadOutput && width-used >= 5 {
-		buf.WriteString(" \x1b[36mnew\x1b[0m")
-		if selected {
-			buf.WriteString("\x1b[48;5;237m")
+		used += bw
+	}
+	switch s.State {
+	case protocol.SessionStateNeedsInput:
+		writeBadge("\x1b[1;31m", "! input")
+	case protocol.SessionStateWorking:
+		writeBadge("\x1b[36m", "working")
+	case protocol.SessionStateIdle:
+		if s.HasBell {
+			writeBadge("\x1b[1;31m", "!")
+		} else {
+			writeBadge("\x1b[32m", "idle")
 		}
-		used += 4
+	default:
+		if s.HasBell {
+			writeBadge("\x1b[1;31m", "!")
+		} else if s.UnreadOutput {
+			writeBadge("\x1b[36m", "new")
+		}
 	}
 
-	// Metadata suffix: attached status + fg command + short cwd + age
+	// Metadata suffix: state message + attached status + fg command + short cwd + age
 	var metaParts []string
+	if s.StateMessage != "" {
+		metaParts = append(metaParts, s.StateMessage)
+	}
 	if s.Attached && s.ID != st.cfg.CurrentSessionID {
 		metaParts = append(metaParts, "attached")
 	}
@@ -1996,21 +2026,44 @@ func (st *state) renderPreviewPane(buf *bytes.Buffer, startCol, width int) {
 	buf.WriteString("\x1b[0m")
 	used += runewidth.StringWidth(baseTrunc)
 
-	if s.HasBell {
-		badge := " · ! bell"
-		if bw := runewidth.StringWidth(badge); used+bw <= maxW {
-			buf.WriteString("\x1b[1;31m")
-			buf.WriteString(badge)
-			buf.WriteString("\x1b[0m")
-			used += bw
+	writePreviewBadge := func(ansi, badge string) {
+		avail := maxW - used
+		if avail <= 4 {
+			return
 		}
-	} else if s.UnreadOutput {
-		badge := " · ● new"
-		if bw := runewidth.StringWidth(badge); used+bw <= maxW {
-			buf.WriteString("\x1b[1;36m")
-			buf.WriteString(badge)
-			buf.WriteString("\x1b[0m")
-			used += bw
+		text := truncateVisual(badge, avail)
+		if text == "" {
+			return
+		}
+		buf.WriteString(ansi)
+		buf.WriteString(text)
+		buf.WriteString("\x1b[0m")
+		used += runewidth.StringWidth(text)
+	}
+	switch s.State {
+	case protocol.SessionStateNeedsInput:
+		badge := " · ! needs input"
+		if s.StateMessage != "" {
+			badge += ": " + s.StateMessage
+		}
+		writePreviewBadge("\x1b[1;31m", badge)
+	case protocol.SessionStateWorking:
+		badge := " · ◐ working"
+		if s.StateMessage != "" {
+			badge += ": " + s.StateMessage
+		}
+		writePreviewBadge("\x1b[1;36m", badge)
+	case protocol.SessionStateIdle:
+		badge := " · ○ idle"
+		if s.StateMessage != "" {
+			badge += ": " + s.StateMessage
+		}
+		writePreviewBadge("\x1b[32m", badge)
+	default:
+		if s.HasBell {
+			writePreviewBadge("\x1b[1;31m", " · ! bell")
+		} else if s.UnreadOutput {
+			writePreviewBadge("\x1b[1;36m", " · ● new")
 		}
 	}
 

@@ -53,3 +53,28 @@ func TestFilterSessionsPreservesInputOrderOnScoreTies(t *testing.T) {
 		t.Fatalf("expected input order [s1, s2] to be preserved on equal scores, got %+v", res)
 	}
 }
+
+func TestFilterSessionsMatchesStateAndMessage(t *testing.T) {
+	sessions := []protocol.SessionInfo{
+		{ID: "s1", Name: "alpha", State: protocol.SessionStateNeedsInput, StateMessage: "Approve rm -rf"},
+		{ID: "s2", Name: "beta", State: protocol.SessionStateWorking, StateMessage: "Running tests"},
+		{ID: "s3", Name: "gamma", State: protocol.SessionStateIdle},
+	}
+
+	res := FilterSessions(sessions, "needs-input")
+	if len(res) != 1 || res[0].Session.ID != "s1" {
+		t.Fatalf("FilterSessions('needs-input') = %+v, want [s1]", res)
+	}
+	res2 := FilterSessions(sessions, "working")
+	if len(res2) != 1 || res2[0].Session.ID != "s2" {
+		t.Fatalf("FilterSessions('working') = %+v, want [s2]", res2)
+	}
+	res3 := FilterSessions(sessions, "idle")
+	if len(res3) != 1 || res3[0].Session.ID != "s3" {
+		t.Fatalf("FilterSessions('idle') = %+v, want [s3]", res3)
+	}
+	res4 := FilterSessions(sessions, "Approve")
+	if len(res4) != 1 || res4[0].Session.ID != "s1" {
+		t.Fatalf("FilterSessions('Approve') = %+v, want [s1]", res4)
+	}
+}

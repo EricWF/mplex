@@ -53,14 +53,7 @@ func RunInteractive(opts Options) error {
 	initRC.SetWindowTitleEnabled(opts.WindowTitle)
 
 	sz := readWinSize(os.Stdin)
-	helloResp, err := initRC.Hello(protocol.HelloReq{
-		Size:        sz,
-		Term:        os.Getenv("TERM"),
-		TermProgram: os.Getenv("TERM_PROGRAM"),
-		ColorTerm:   os.Getenv("COLORTERM"),
-		ReplayLines: opts.ReplayLines,
-		Interactive: true,
-	})
+	helloResp, err := initRC.Hello(DetectClientHello(os.Stdin, sz, opts.ReplayLines, opts.WindowTitle))
 	if err != nil {
 		_ = initRC.Close()
 		return fmt.Errorf("handshake failed: %w", err)
@@ -524,14 +517,7 @@ func RunInteractive(opts Options) error {
 			}
 			newRC.SetWindowTitleEnabled(opts.WindowTitle)
 			newRC.SetSuppressOutput(suppressOutput)
-			resp, helloErr := newRC.Hello(protocol.HelloReq{
-				Size:        getSize(),
-				Term:        os.Getenv("TERM"),
-				TermProgram: os.Getenv("TERM_PROGRAM"),
-				ColorTerm:   os.Getenv("COLORTERM"),
-				ReplayLines: opts.ReplayLines,
-				Interactive: true,
-			})
+			resp, helloErr := newRC.Hello(DetectClientHello(os.Stdin, getSize(), opts.ReplayLines, opts.WindowTitle))
 			if helloErr != nil {
 				_ = newRC.Close()
 				lastErr = helloErr
@@ -1798,19 +1784,7 @@ func drainBytes(ch <-chan []byte) {
 }
 
 func formatWindowTitle(sessionName, innerTitle string) string {
-	name := strings.TrimSpace(sessionName)
-	title := strings.TrimSpace(innerTitle)
-	if name == "" {
-		return title
-	}
-	prefix := "[" + name + "]"
-	if title == "" {
-		return prefix
-	}
-	if strings.HasPrefix(title, prefix) {
-		return title
-	}
-	return prefix + " " + title
+	return protocol.FormatWindowTitle(sessionName, innerTitle)
 }
 
 func formatWindowTitleOSC(sessionName, innerTitle string) []byte {

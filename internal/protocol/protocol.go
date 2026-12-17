@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Message types for the length-prefixed binary Unix socket protocol.
@@ -64,6 +67,10 @@ const (
 	MsgUpgradeDaemonReq    byte = 51
 	MsgUpgradeDaemonResp   byte = 52
 	MsgSendGuardedReq      byte = 53
+	MsgListClientsReq      byte = 54
+	MsgListClientsResp     byte = 55
+	MsgSetStateReq         byte = 56
+	MsgSetStateResp        byte = 57
 )
 
 // MaxFrameSize guards against malformed frames (64 MiB allows huge scrollback replays).
@@ -200,43 +207,242 @@ type WinSize struct {
 	YPixel uint16 `json:"ypixel"`
 }
 
+// WindowInfo describes the outer terminal and display/window-manager context
+// of an interactive mplex client.
+type WindowInfo struct {
+	WindowID       string            `json:"window_id,omitempty"`
+	Title          string            `json:"title,omitempty"`
+	Term           string            `json:"term,omitempty"`
+	TermProgram    string            `json:"term_program,omitempty"`
+	TermProgramVer string            `json:"term_program_version,omitempty"`
+	BundleID       string            `json:"bundle_id,omitempty"`
+	Display        string            `json:"display,omitempty"`
+	WaylandDisplay string            `json:"wayland_display,omitempty"`
+	SessionType    string            `json:"session_type,omitempty"`
+	Desktop        string            `json:"desktop,omitempty"`
+	Rows           int               `json:"rows,omitempty"`
+	Cols           int               `json:"cols,omitempty"`
+	XPixel         int               `json:"xpixel,omitempty"`
+	YPixel         int               `json:"ypixel,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+}
+
+// Clone returns a deep copy of WindowInfo (including its Env map).
+func (w *WindowInfo) Clone() *WindowInfo {
+	if w == nil {
+		return nil
+	}
+	cp := *w
+	if len(w.Env) > 0 {
+		cp.Env = make(map[string]string, len(w.Env))
+		for k, v := range w.Env {
+			cp.Env[k] = v
+		}
+	} else {
+		cp.Env = nil
+	}
+	return &cp
+}
+
+// IsZero reports whether every field of WindowInfo is empty/zero.
+func (w WindowInfo) IsZero() bool {
+	return w.WindowID == "" &&
+		w.Title == "" &&
+		w.Term == "" &&
+		w.TermProgram == "" &&
+		w.TermProgramVer == "" &&
+		w.BundleID == "" &&
+		w.Display == "" &&
+		w.WaylandDisplay == "" &&
+		w.SessionType == "" &&
+		w.Desktop == "" &&
+		w.Rows == 0 &&
+		w.Cols == 0 &&
+		w.XPixel == 0 &&
+		w.YPixel == 0 &&
+		len(w.Env) == 0
+}
+
+// ClientInfo describes an attached interactive mplex client (outer terminal
+// window hosting one or more sessions).
+type ClientInfo struct {
+	ID               string      `json:"id"`
+	PID              int         `json:"pid,omitempty"`
+	PPID             int         `json:"ppid,omitempty"`
+	TerminalPID      int         `json:"terminal_pid,omitempty"`
+	TerminalName     string      `json:"terminal_name,omitempty"`
+	TTY              string      `json:"tty,omitempty"`
+	Window           *WindowInfo `json:"window,omitempty"`
+	SessionID        string      `json:"session_id,omitempty"`
+	SessionName      string      `json:"session_name,omitempty"`
+	Split            bool        `json:"split,omitempty"`
+	SessionIDs       []string    `json:"session_ids,omitempty"`
+	SessionNames     []string    `json:"session_names,omitempty"`
+	FocusedSessionID string      `json:"focused_session_id,omitempty"`
+	LastActiveAt     time.Time   `json:"last_active_at,omitempty"`
+}
+
+// FormatWindowTitle formats the outer terminal window title tagged with
+// [session] when window title tagging is enabled.
+func FormatWindowTitle(sessionName, innerTitle string) string {
+	name := strings.TrimSpace(sessionName)
+	title := strings.TrimSpace(innerTitle)
+	if name == "" {
+		return title
+	}
+	prefix := "[" + name + "]"
+	if title == "" {
+		return prefix
+	}
+	if strings.HasPrefix(title, prefix) {
+		return title
+	}
+	return prefix + " " + title
+}
+
+// Canonical session activity/attention states reported by agents or hooks.
+const (
+	SessionStateNone       = ""
+	SessionStateWorking    = "working"
+	SessionStateNeedsInput = "needs_input"
+	SessionStateIdle       = "idle"
+)
+
+// NormalizeSessionState normalizes canonical state names and ergonomic aliases
+// (e.g. "needs-input", "waiting", "busy", "ready", "clear") to one of
+// "", "working", "needs_input", or "idle".
+func NormalizeSessionState(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.ReplaceAll(norm, "-", "_")
+	norm = strings.ReplaceAll(norm, " ", "_")
+	switch norm {
+	case "", "clear", "none", "dismiss", "off":
+		return SessionStateNone, nil
+	case "working", "busy", "running":
+		return SessionStateWorking, nil
+	case "needs_input", "input", "waiting", "attention":
+		return SessionStateNeedsInput, nil
+	case "idle", "ready", "done":
+		return SessionStateIdle, nil
+	default:
+		return "", fmt.Errorf("invalid session state %q (expected working, needs_input, idle, or clear)", raw)
+	}
+}
+
+// SanitizeStateMessage cleans a short user/hook-supplied state detail message
+// so it is safe to display in TUI rows, headers, and tables.
+func SanitizeStateMessage(raw string) string {
+	const maxRunes = 200
+	var b strings.Builder
+	prevSpace := false
+	n := 0
+	for i := 0; i < len(raw); {
+		if raw[i] == 0x1b {
+			// Skip basic ANSI escape sequences (CSI/OSC/single-char ESC).
+			i++
+			if i < len(raw) && raw[i] == '[' {
+				i++
+				for i < len(raw) && (raw[i] < 0x40 || raw[i] > 0x7e) {
+					i++
+				}
+				if i < len(raw) {
+					i++
+				}
+			} else if i < len(raw) && raw[i] == ']' {
+				i++
+				for i < len(raw) {
+					if raw[i] == '\a' {
+						i++
+						break
+					}
+					if raw[i] == 0x1b && i+1 < len(raw) && raw[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+			} else if i < len(raw) {
+				i++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if size == 0 {
+			break
+		}
+		i += size
+		if r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r) {
+			if b.Len() > 0 && !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+				n++
+			}
+		} else if unicode.IsControl(r) {
+			continue
+		} else {
+			b.WriteRune(r)
+			prevSpace = false
+			n++
+		}
+		if n >= maxRunes {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // SessionInfo summarizes a running session for listing and the switcher UI.
 type SessionInfo struct {
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	PID          int       `json:"pid"`
-	FgCommand    string    `json:"fg_command"`
-	Cwd          string    `json:"cwd"`
-	Title        string    `json:"title"`
-	Rows         int       `json:"rows"`
-	Cols         int       `json:"cols"`
-	InAltScreen  bool      `json:"in_alt_screen"`
-	Attached     bool      `json:"attached"`
-	AttachedBy   string    `json:"attached_by,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	LastActiveAt time.Time `json:"last_active_at"`
-	Scrollback   int       `json:"scrollback_lines"`
-	Generation   uint64    `json:"generation"`
-	UnreadOutput bool      `json:"unread_output,omitempty"`
-	HasBell      bool      `json:"has_bell,omitempty"`
+	ID             string      `json:"id"`
+	Name           string      `json:"name"`
+	PID            int         `json:"pid"`
+	FgPID          int         `json:"fg_pid,omitempty"`
+	FgCommand      string      `json:"fg_command"`
+	Cwd            string      `json:"cwd"`
+	Title          string      `json:"title"`
+	State          string      `json:"state,omitempty"`
+	StateMessage   string      `json:"state_message,omitempty"`
+	StateUpdatedAt *time.Time  `json:"state_updated_at,omitempty"`
+	ClearOnInput   bool        `json:"clear_on_input,omitempty"`
+	Rows           int         `json:"rows"`
+	Cols           int         `json:"cols"`
+	InAltScreen    bool        `json:"in_alt_screen"`
+	Attached       bool        `json:"attached"`
+	AttachedBy     string      `json:"attached_by,omitempty"`
+	Client         *ClientInfo `json:"client,omitempty"`
+	CreatedAt      time.Time   `json:"created_at"`
+	LastActiveAt   time.Time   `json:"last_active_at"`
+	Scrollback     int         `json:"scrollback_lines"`
+	Generation     uint64      `json:"generation"`
+	UnreadOutput   bool        `json:"unread_output,omitempty"`
+	HasBell        bool        `json:"has_bell,omitempty"`
 }
 
 type HelloReq struct {
-	ClientID    string  `json:"client_id"`
-	Size        WinSize `json:"size"`
-	Term        string  `json:"term"`
-	TermProgram string  `json:"term_program,omitempty"`
-	ColorTerm   string  `json:"colorterm"`
-	ReplayLines int     `json:"replay_lines"`
-	Interactive bool    `json:"interactive"`
+	ClientID     string      `json:"client_id"`
+	PID          int         `json:"pid,omitempty"`
+	PPID         int         `json:"ppid,omitempty"`
+	TerminalPID  int         `json:"terminal_pid,omitempty"`
+	TerminalName string      `json:"terminal_name,omitempty"`
+	TTY          string      `json:"tty,omitempty"`
+	Window       *WindowInfo `json:"window,omitempty"`
+	WindowTitle  bool        `json:"window_title,omitempty"`
+	Size         WinSize     `json:"size"`
+	Term         string      `json:"term"`
+	TermProgram  string      `json:"term_program,omitempty"`
+	ColorTerm    string      `json:"colorterm"`
+	ReplayLines  int         `json:"replay_lines"`
+	Interactive  bool        `json:"interactive"`
 }
 
 type HelloResp struct {
-	ClientID            string `json:"client_id"`
-	DaemonVersion       string `json:"daemon_version,omitempty"`
-	SupportsLiveUpgrade bool   `json:"supports_live_upgrade,omitempty"`
-	SupportsGuardedSend bool   `json:"supports_guarded_send,omitempty"`
-	Error               string `json:"error,omitempty"`
+	ClientID             string `json:"client_id"`
+	DaemonVersion        string `json:"daemon_version,omitempty"`
+	SupportsLiveUpgrade  bool   `json:"supports_live_upgrade,omitempty"`
+	SupportsGuardedSend  bool   `json:"supports_guarded_send,omitempty"`
+	SupportsListClients  bool   `json:"supports_list_clients,omitempty"`
+	SupportsSessionState bool   `json:"supports_session_state,omitempty"`
+	Error                string `json:"error,omitempty"`
 }
 
 type ListReq struct{}
@@ -244,6 +450,13 @@ type ListReq struct{}
 type ListResp struct {
 	Sessions []SessionInfo `json:"sessions"`
 	Error    string        `json:"error,omitempty"`
+}
+
+type ListClientsReq struct{}
+
+type ListClientsResp struct {
+	Clients []ClientInfo `json:"clients"`
+	Error   string       `json:"error,omitempty"`
 }
 
 type CreateReq struct {
@@ -524,4 +737,16 @@ type UpgradeDaemonResp struct {
 	BinaryPath  string `json:"binary_path,omitempty"`
 	Sessions    int    `json:"sessions"`
 	Error       string `json:"error,omitempty"`
+}
+
+type SetStateReq struct {
+	Target       string `json:"target"`
+	State        string `json:"state"`
+	Message      string `json:"message,omitempty"`
+	ClearOnInput bool   `json:"clear_on_input,omitempty"`
+}
+
+type SetStateResp struct {
+	Session SessionInfo `json:"session"`
+	Error   string      `json:"error,omitempty"`
 }

@@ -118,6 +118,8 @@ complete -c mplex -n __mplex_needs_command -a split -d 'Split terminal (opens se
 complete -c mplex -n __mplex_needs_command -a unsplit -d 'Unsplit back to focused pane'
 complete -c mplex -n __mplex_needs_command -a focus -d 'Move focus between split panes'
 complete -c mplex -n __mplex_needs_command -a list -d 'List active sessions'
+complete -c mplex -n __mplex_needs_command -a clients -d 'List attached interactive terminal windows'
+complete -c mplex -n __mplex_needs_command -a state -d 'Inspect, mark, or clear a session state'
 complete -c mplex -n __mplex_needs_command -a status -d 'Check if current shell is inside an mplex session'
 complete -c mplex -n __mplex_needs_command -a whoami -d 'Check if current shell is inside an mplex session'
 complete -c mplex -n __mplex_needs_command -a capture -d 'Read session screen or scrollback'
@@ -188,8 +190,23 @@ complete -c mplex -n '__mplex_using_command focus' -l socket -r -F -d 'Daemon Un
 complete -c mplex -n '__mplex_using_command focus' -a 'left right up down next prev' -d 'Direction'
 
 # list
+complete -c mplex -n '__mplex_using_command list ls' -l state -r -a 'working needs_input idle clear' -d 'Filter sessions by state'
+complete -c mplex -n '__mplex_using_command list ls' -s w -l wide -d 'Include foreground PID and attached client/window columns'
 complete -c mplex -n '__mplex_using_command list ls' -l json -d 'Output sessions as JSON'
 complete -c mplex -n '__mplex_using_command list ls' -l socket -r -F -d 'Daemon Unix socket path'
+
+# clients
+complete -c mplex -n '__mplex_using_command clients' -l json -d 'Output attached interactive clients as JSON'
+complete -c mplex -n '__mplex_using_command clients' -l socket -r -F -d 'Daemon Unix socket path'
+
+# state
+complete -c mplex -n '__mplex_using_command state' -s s -l session -r -a '(__mplex_sessions)' -d 'Target session (defaults to $MPLEX_SESSION_ID)'
+complete -c mplex -n '__mplex_using_command state' -s m -l message -r -d 'Short status message'
+complete -c mplex -n '__mplex_using_command state' -l clear-on-input -d 'Auto-clear state on human keyboard input'
+complete -c mplex -n '__mplex_using_command state' -s q -l quiet -d 'Suppress output and ignore if outside mplex'
+complete -c mplex -n '__mplex_using_command state' -l json -d 'Output session metadata as JSON'
+complete -c mplex -n '__mplex_using_command state' -l socket -r -F -d 'Daemon Unix socket path'
+complete -c mplex -n '__mplex_using_command state' -a 'working needs_input idle clear' -d 'Session state'
 
 # status
 complete -c mplex -n '__mplex_using_command status whoami' -s q -l quiet -d 'Suppress output and signal via exit code'
@@ -341,6 +358,8 @@ _mplex() {
         'unsplit:Unsplit back to focused pane'
         'focus:Move focus between split panes'
         'list:List active sessions'
+        'clients:List attached interactive terminal windows'
+        'state:Inspect, mark, or clear a session state'
         'status:Check if current shell is inside an mplex session'
         'whoami:Check if current shell is inside an mplex session'
         'capture:Read session screen or scrollback'
@@ -448,8 +467,26 @@ _mplex() {
                     ;;
                 list|ls)
                     _arguments \
+                        '--state=[Filter sessions by state]:state:(working needs_input idle clear)' \
+                        '(-w --wide)'{-w,--wide}'[Include foreground PID and attached client/window columns]' \
                         '--json[Output sessions as JSON]' \
                         '--socket=[Daemon Unix socket path]:socket file:_files'
+                    ;;
+                clients)
+                    _arguments \
+                        '--json[Output attached interactive clients as JSON]' \
+                        '--socket=[Daemon Unix socket path]:socket file:_files'
+                    ;;
+                state)
+                    _arguments \
+                        '(-s --session)'{-s,--session}'=[Target session]:session:_mplex_sessions' \
+                        '(-m --message)'{-m,--message}'=[Short status message]:message:' \
+                        '--clear-on-input[Auto-clear state on human keyboard input]' \
+                        '(-q --quiet)'{-q,--quiet}'[Suppress output and ignore if outside mplex]' \
+                        '--json[Output session metadata as JSON]' \
+                        '--socket=[Daemon Unix socket path]:socket file:_files' \
+                        '1:state:(working needs_input idle clear)' \
+                        '2:session:_mplex_sessions'
                     ;;
                 status|whoami)
                     _arguments \
@@ -623,6 +660,11 @@ _mplex_completions() {
         esac
     done
 
+    local sessions=""
+    _mplex_load_sessions() {
+        sessions="$(mplex "${sock_args[@]}" __complete-sessions 2>/dev/null)"
+    }
+
     # Complete values for option flags that expect paths or specific keywords.
     case "$prev" in
         --socket|--file|--binary)
@@ -637,6 +679,18 @@ _mplex_completions() {
             COMPREPLY=( $(compgen -W "cwd numeric" -- "$cur") )
             return 0
             ;;
+        --state)
+            COMPREPLY=( $(compgen -W "working needs_input idle clear" -- "$cur") )
+            return 0
+            ;;
+        -s|--session)
+            _mplex_load_sessions
+            if [[ -n "$sessions" ]]; then
+                local IFS=$'\n'
+                COMPREPLY=( $(compgen -W "$sessions" -- "$cur") )
+            fi
+            return 0
+            ;;
         --key)
             if [[ "$subcmd" == "send" || "$subcmd" == "write" ]]; then
                 COMPREPLY=( $(compgen -W "enter tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-z ctrl-l" -- "$cur") )
@@ -648,12 +702,7 @@ _mplex_completions() {
     esac
 
     local global_flags="--socket --key --last-key --split-v-key --split-h-key --unsplit-key --focus-left-key --focus-right-key --focus-up-key --focus-down-key --scrollback --replay-lines --window-title --naming --pick --nested --version --help"
-    local commands="new attach switch last split unsplit focus list status whoami capture read logs send follow wait mcp rename kill detach save restore config completion update reload version help"
-
-    local sessions=""
-    _mplex_load_sessions() {
-        sessions="$(mplex "${sock_args[@]}" __complete-sessions 2>/dev/null)"
-    }
+    local commands="new attach switch last split unsplit focus list clients state status whoami capture read logs send follow wait mcp rename kill detach save restore config completion update reload version help"
 
     if [[ -z "$subcmd" ]]; then
         if [[ "$cur" == -* ]]; then
@@ -701,7 +750,18 @@ _mplex_completions() {
             return 0
             ;;
         list|ls)
+            flags="--state -w --wide --json --socket"
+            ;;
+        clients)
             flags="--json --socket"
+            ;;
+        state)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "-s --session -m --message --clear-on-input -q --quiet --json --socket" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "working needs_input idle clear" -- "$cur") )
+            fi
+            return 0
             ;;
         status|whoami)
             flags="-q --quiet --name --json --socket"

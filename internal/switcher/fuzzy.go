@@ -77,6 +77,24 @@ func FilterSessions(sessions []protocol.SessionInfo, query string) []FuzzyResult
 				}
 			}
 
+			// 5. Try matching session state (e.g. "needs_input", "needs-input", "working", "idle") and message
+			if s.State != "" {
+				stateText := s.State
+				if s.State == protocol.SessionStateNeedsInput {
+					stateText = "needs_input needs-input waiting attention"
+				}
+				if sc, _, ok := fuzzyScore(stateText, tok); ok && sc+20 > bestTokScore {
+					bestTokScore = sc + 20
+					bestNamePos = nil
+				}
+			}
+			if s.StateMessage != "" {
+				if sc, _, ok := fuzzyScore(s.StateMessage, tok); ok && sc+10 > bestTokScore {
+					bestTokScore = sc + 10
+					bestNamePos = nil
+				}
+			}
+
 			if bestTokScore < 0 {
 				matchedAll = false
 				break

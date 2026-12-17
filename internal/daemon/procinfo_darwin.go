@@ -10,10 +10,10 @@ import (
 )
 
 // inspectForegroundProc queries the PTY master fd for its foreground process
-// group leader and reads its command name via sysctl kern.proc.pid (zero CGO,
+// group leader and reads its PID and command name via sysctl kern.proc.pid (zero CGO,
 // zero subprocesses, safe on Apple Silicon and corporate FUSE mounts).
 // Working directory is populated from OSC 7 shell integration and initialCwd.
-func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgCmd string, cwd string) {
+func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgPID int, fgCmd string, cwd string) {
 	pid := fallbackPID
 	if ptmx != nil {
 		if raw, err := ptmx.SyscallConn(); err == nil {
@@ -25,11 +25,11 @@ func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgCmd string, cwd st
 		}
 	}
 	if pid <= 0 {
-		return "", ""
+		return 0, "", ""
 	}
 
 	if kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err == nil && kp != nil {
 		fgCmd = strings.TrimSpace(unix.ByteSliceToString(kp.Proc.P_comm[:]))
 	}
-	return fgCmd, ""
+	return pid, fgCmd, ""
 }

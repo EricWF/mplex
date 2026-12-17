@@ -212,7 +212,10 @@ func (d *Daemon) handleLayoutReq(c *ClientConn, req protocol.LayoutReq) protocol
 
 	// Attach & resize every pane's session in composited mode.
 	infos := make(map[string]protocol.SessionInfo, len(entries))
+	paneSessionIDs := make([]string, 0, len(entries))
+	paneSessionNames := make(map[string]string, len(entries))
 	var newFocusedSess *Session
+	var focusedInfo protocol.SessionInfo
 	for _, e := range entries {
 		rows := max(1, e.spec.ContentRows)
 		cols := max(1, e.spec.ContentCols)
@@ -227,14 +230,23 @@ func (d *Daemon) handleLayoutReq(c *ClientConn, req protocol.LayoutReq) protocol
 			return protocol.LayoutResp{Error: err.Error()}
 		}
 		infos[e.sess.id] = info
+		paneSessionIDs = append(paneSessionIDs, e.sess.id)
+		paneSessionNames[e.sess.id] = info.Name
 		if e.spec.Focused {
 			newFocusedSess = e.sess
+			focusedInfo = info
 		}
 	}
 	if newFocusedSess == nil && len(entries) > 0 {
 		newFocusedSess = entries[0].sess
+		focusedInfo = infos[newFocusedSess.id]
 	}
-	c.setSplitSessions(newMap)
+	c.setSplitState(newMap, paneSessionIDs, paneSessionNames, focusedInfo.ID, focusedInfo.Name, focusedInfo.Title)
+	cliSnap := c.infoSnapshot()
+	for id, info := range infos {
+		info.Client = cliSnap
+		infos[id] = info
+	}
 
 	// Start or update compositor and render immediately.
 	c.compMu.Lock()
@@ -748,10 +760,14 @@ func renderPaneHeader(info protocol.SessionInfo, focused bool, scrollOffset, wid
 		writePart("\x1b[1;97m", info.Name)
 	} else {
 		writePart("\x1b[2m", "   ")
-		if info.HasBell {
+		if info.State == protocol.SessionStateNeedsInput || info.HasBell {
 			writePart("\x1b[1;31m", "◆ ")
+		} else if info.State == protocol.SessionStateWorking {
+			writePart("\x1b[1;36m", "◐ ")
 		} else if info.UnreadOutput {
 			writePart("\x1b[36m", "● ")
+		} else if info.State == protocol.SessionStateIdle {
+			writePart("\x1b[32m", "○ ")
 		} else {
 			writePart("\x1b[2m", "○ ")
 		}
@@ -762,15 +778,38 @@ func renderPaneHeader(info protocol.SessionInfo, focused bool, scrollOffset, wid
 		writePart("\x1b[2m", " ["+info.FgCommand+"]")
 	}
 
-	// Reserve space for scroll / bell badges on the right.
+	// Reserve space for scroll / state / bell badges on the right.
 	rightText := ""
 	rightAnsi := ""
 	if scrollOffset > 0 {
 		rightText = fmt.Sprintf(" ↑%d ", scrollOffset)
 		rightAnsi = "\x1b[1;33m"
-	} else if !focused && info.HasBell {
-		rightText = " ! "
-		rightAnsi = "\x1b[1;31m"
+	} else {
+		switch info.State {
+		case protocol.SessionStateNeedsInput:
+			rightText = " ! input "
+			if info.StateMessage != "" && width-used > 24 {
+				maxMsg := min(24, (width-used)/2)
+				rightText = " ! input: " + truncateDisplay(info.StateMessage, maxMsg) + " "
+			}
+			rightAnsi = "\x1b[1;31m"
+		case protocol.SessionStateWorking:
+			rightText = " ◐ working "
+			rightAnsi = "\x1b[36m"
+		case protocol.SessionStateIdle:
+			if !focused && info.HasBell {
+				rightText = " ! "
+				rightAnsi = "\x1b[1;31m"
+			} else {
+				rightText = " ○ idle "
+				rightAnsi = "\x1b[32m"
+			}
+		default:
+			if !focused && info.HasBell {
+				rightText = " ! "
+				rightAnsi = "\x1b[1;31m"
+			}
+		}
 	}
 	rightW := runewidth.StringWidth(rightText)
 

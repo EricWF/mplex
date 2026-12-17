@@ -184,3 +184,75 @@ func TestDaemonSplitCompositorRenderingInputCopyAndUnsplit(t *testing.T) {
 		t.Fatalf("re-attach s2 after unsplit: %v", err)
 	}
 }
+
+func TestSplitCompositorRendersSessionStateInPaneHeaders(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "mplex.sock")
+	d := New(sock)
+	go func() { _ = d.Start() }()
+	defer d.Close()
+
+	var outBuf syncOutBuf
+	var rc *client.RPCConn
+	var err error
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rc, err = client.Dial(sock, &outBuf)
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial daemon: %v", err)
+	}
+	defer rc.Close()
+
+	if _, err := rc.Hello(protocol.HelloReq{
+		Size:        protocol.WinSize{Rows: 24, Cols: 101},
+		Term:        "xterm-256color",
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+
+	s1, err := rc.Create(protocol.CreateReq{Name: "claude-a", Cmd: []string{"/bin/sh"}, Size: protocol.WinSize{Rows: 23, Cols: 50}})
+	if err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	s2, err := rc.Create(protocol.CreateReq{Name: "claude-b", Cmd: []string{"/bin/sh"}, Size: protocol.WinSize{Rows: 23, Cols: 50}})
+	if err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+
+	_, err = rc.SetLayout(protocol.LayoutReq{
+		OuterSize: protocol.WinSize{Rows: 24, Cols: 101},
+		Panes: []protocol.PaneSpec{
+			{PaneID: "p1", SessionID: s1.ID, Row: 0, Col: 0, Rows: 24, Cols: 50, ContentRow: 1, ContentRows: 23, ContentCols: 50, Focused: true},
+			{PaneID: "p2", SessionID: s2.ID, Row: 0, Col: 51, Rows: 24, Cols: 50, ContentRow: 1, ContentRows: 23, ContentCols: 50, Focused: false},
+		},
+		Dividers: []protocol.DividerSpec{{Vertical: true, Row: 0, Col: 50, Length: 24}},
+	})
+	if err != nil {
+		t.Fatalf("SetLayout: %v", err)
+	}
+
+	// Mark s1 working and s2 needs_input — compositor must immediately redraw headers!
+	if _, err := rc.SetSessionState(protocol.SetStateReq{Target: s1.ID, State: "working"}); err != nil {
+		t.Fatalf("SetSessionState s1: %v", err)
+	}
+	if _, err := rc.SetSessionState(protocol.SetStateReq{Target: s2.ID, State: "needs_input", Message: "Approve"}); err != nil {
+		t.Fatalf("SetSessionState s2: %v", err)
+	}
+
+	renderDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(renderDeadline) {
+		outer := vt.New(24, 101, 100)
+		outer.Write([]byte(outBuf.String()))
+		screen := strings.Join(outer.Capture(vt.CaptureOptions{JoinWrapped: false}), "\n")
+		if strings.Contains(screen, "working") && strings.Contains(screen, "! input: Approve") {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for split pane headers to reflect state badges")
+}

@@ -51,7 +51,9 @@ curl -sSL https://github.com/EricWF/mplex/releases/latest/download/mplex-darwin-
 ./mplex --pick
 
 # Manage sessions from the CLI
-./mplex list
+./mplex list                # list sessions (--state needs_input to filter; --wide for client/window columns)
+./mplex clients             # list attached interactive windows (PIDs, TTY, window metadata)
+./mplex state needs-input -m "Approve Bash" --clear-on-input  # mark/dismiss session agent state
 ./mplex status              # check if current shell is inside an mplex session (supports -q, --name, --json)
 ./mplex new work -c ~/projects/work
 ./mplex new build -d -- make watch
@@ -117,8 +119,18 @@ For example, in **Ghostty** (`~/.config/ghostty/config`) or **Kitty** / **WezTer
 Every session-management command works non-interactively and supports `--json` output, and `mplex` ships a **built-in stdio MCP server** with zero external dependencies:
 
 ```bash
-# Structured session inventory (includes id, pid, fg_command, cwd, title, scrollback, generation, attached, unread_output, has_bell)
+# Structured session inventory (includes id, pid, fg_pid, fg_command, cwd, title, state, state_message, scrollback, generation, attached, client.{pid,ppid,terminal_pid,terminal_name,tty,window}, unread_output, has_bell)
 mplex list --json
+mplex list --state needs_input --json
+
+# Mark or dismiss agent/attention state (working, needs_input, idle, clear; defaults to $MPLEX_SESSION_ID)
+mplex state working -q
+mplex state needs-input -m "Approve Bash command" --clear-on-input -q
+mplex state idle -q
+mplex state clear -q
+
+# List all attached interactive terminal windows (PIDs, ancestor terminal PID, TTY, outer window title & display/terminal IDs, displayed/focused sessions)
+mplex clients --json
 
 # Create detached sessions with structured metadata output
 mplex new api -d -c ~/projects/api --json -- npm run dev
@@ -152,7 +164,7 @@ mplex kill backend --json
 
 ### Built-in MCP Server (`mplex mcp`)
 
-Point Claude Code, Cursor, Antigravity, or any MCP-compatible client at `mplex mcp` over stdio to expose `list_sessions`, `create_session`, `capture_session`, `send_input`, `switch_session`, `wait_session`, `rename_session`, and `kill_session` natively:
+Point Claude Code, Cursor, Antigravity, or any MCP-compatible client at `mplex mcp` over stdio to expose `list_sessions`, `set_session_state`, `list_clients`, `create_session`, `capture_session`, `send_input`, `switch_session`, `wait_session`, `rename_session`, and `kill_session` natively:
 
 ```json
 {
@@ -161,6 +173,22 @@ Point Claude Code, Cursor, Antigravity, or any MCP-compatible client at `mplex m
       "command": "mplex",
       "args": ["mcp"]
     }
+  }
+}
+```
+
+### Claude Code Hooks Integration (Session Activity & Attention States)
+
+Because `mplex` injects `MPLEX_SESSION_ID` and `MPLEX_SOCKET` into every session and `mplex state -q` exits 0 silently outside `mplex`, you can wire Claude Code hooks directly in `~/.claude/settings.json` to display `working`, `needs_input`, and `idle` badges in the switcher, split-pane headers, `mplex list`, and MCP:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "mplex state working -q" }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "mplex state working -q" }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "command": "mplex state needs_input -m 'Needs input' --clear-on-input -q" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "mplex state idle -q" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "mplex state clear -q" }] }]
   }
 }
 ```

@@ -24,18 +24,22 @@ const defaultScrollback = 10000
 // SessionSnapshot captures the complete serializable state of a live Session
 // for zero-downtime in-place daemon upgrade via syscall.Exec.
 type SessionSnapshot struct {
-	ID           string
-	Name         string
-	PID          int
-	PtmxFD       int
-	CreatedAt    time.Time
-	InitialCwd   string
-	Size         protocol.WinSize
-	Generation   uint64
-	LastSeenGen  uint64
-	LastSeenBell uint64
-	LastActiveAt time.Time
-	VT           vt.TerminalSnapshot
+	ID             string
+	Name           string
+	PID            int
+	PtmxFD         int
+	CreatedAt      time.Time
+	InitialCwd     string
+	Size           protocol.WinSize
+	Generation     uint64
+	LastSeenGen    uint64
+	LastSeenBell   uint64
+	LastActiveAt   time.Time
+	State          string
+	StateMessage   string
+	StateUpdatedAt time.Time
+	ClearOnInput   bool
+	VT             vt.TerminalSnapshot
 }
 
 // Session owns a single persistent PTY shell/process and its shadow VT emulator.
@@ -67,6 +71,10 @@ type Session struct {
 	lastSeenGen     uint64
 	lastSeenBell    uint64
 	lastActiveAt    time.Time
+	state           string
+	stateMessage    string
+	stateUpdatedAt  time.Time
+	clearOnInput    bool
 	exited          bool
 	exitCode        int
 
@@ -305,10 +313,14 @@ func restoreSession(d *Daemon, snap SessionSnapshot, ptmx *os.File) (*Session, e
 		size:         snap.Size,
 		generation:   gen,
 		followers:    make(map[*ClientConn]struct{}),
-		lastSeenGen:  snap.LastSeenGen,
-		lastSeenBell: snap.LastSeenBell,
-		lastActiveAt: snap.LastActiveAt,
-		queryReplyCh: make(chan []byte, 64),
+		lastSeenGen:    snap.LastSeenGen,
+		lastSeenBell:   snap.LastSeenBell,
+		lastActiveAt:   snap.LastActiveAt,
+		state:          snap.State,
+		stateMessage:   snap.StateMessage,
+		stateUpdatedAt: snap.StateUpdatedAt,
+		clearOnInput:   snap.ClearOnInput,
+		queryReplyCh:   make(chan []byte, 64),
 		done:         make(chan struct{}),
 		readDone:     make(chan struct{}),
 		waitDone:     make(chan struct{}),
@@ -386,10 +398,14 @@ func (s *Session) Snapshot() SessionSnapshot {
 		InitialCwd:   s.initialCwd,
 		Size:         s.size,
 		Generation:   s.generation,
-		LastSeenGen:  s.lastSeenGen,
-		LastSeenBell: s.lastSeenBell,
-		LastActiveAt: s.lastActiveAt,
-		VT:           s.vt.Snapshot(),
+		LastSeenGen:    s.lastSeenGen,
+		LastSeenBell:   s.lastSeenBell,
+		LastActiveAt:   s.lastActiveAt,
+		State:          s.state,
+		StateMessage:   s.stateMessage,
+		StateUpdatedAt: s.stateUpdatedAt,
+		ClearOnInput:   s.clearOnInput,
+		VT:             s.vt.Snapshot(),
 	}
 }
 
@@ -561,7 +577,9 @@ func (s *Session) readLoop() {
 			} else {
 				s.vt.OnClipboard = nil
 			}
+			prevTitle := s.vt.Title
 			s.vt.Write(chunk)
+			newTitle := s.vt.Title
 			s.generation++
 			s.lastActiveAt = time.Now()
 			client := s.client
@@ -569,6 +587,8 @@ func (s *Session) readLoop() {
 			composited := s.composited
 			markOuterKitty := false
 			notifyComposite := false
+			var titleUpdateClient *ClientConn
+			var titleUpdateVal string
 			if client != nil && !paused {
 				if composited {
 					notifyComposite = true
@@ -576,6 +596,10 @@ func (s *Session) readLoop() {
 					s.lastSeenGen = s.vt.Generation
 					s.lastSeenBell = s.vt.BellCount
 					markOuterKitty = s.vt.HasKittyGraphics()
+					if newTitle != prevTitle {
+						titleUpdateClient = client
+						titleUpdateVal = newTitle
+					}
 					client.enqueueFrame(protocol.MsgStdout, chunk)
 				}
 			}
@@ -585,6 +609,9 @@ func (s *Session) readLoop() {
 			s.mu.Unlock()
 			if markOuterKitty {
 				client.setOuterHasKitty(true)
+			}
+			if titleUpdateClient != nil {
+				titleUpdateClient.setOuterTitle(titleUpdateVal)
 			}
 			if notifyComposite {
 				client.notifyCompositeDirty()
@@ -722,7 +749,7 @@ var ErrGenerationMismatch = errors.New("session generation changed")
 
 // WriteInput writes raw bytes from the attached client directly to the PTY.
 func (s *Session) WriteInput(data []byte) error {
-	_, err := s.writeInput(data, nil, false)
+	_, err := s.writeInput(data, nil, false, true)
 	return err
 }
 
@@ -730,10 +757,10 @@ func (s *Session) WriteInput(data []byte) error {
 // generation counter to equal *ifGeneration under the session lock. If the
 // generation moved, nothing is written and ErrGenerationMismatch is returned.
 func (s *Session) SendInput(data []byte, ifGeneration *uint64) (protocol.SessionInfo, error) {
-	return s.writeInput(data, ifGeneration, true)
+	return s.writeInput(data, ifGeneration, true, false)
 }
 
-func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo bool) (protocol.SessionInfo, error) {
+func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo, fromInteractiveClient bool) (protocol.SessionInfo, error) {
 	if len(data) == 0 && ifGeneration == nil {
 		return protocol.SessionInfo{}, nil
 	}
@@ -765,6 +792,17 @@ func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo bool) (
 		return info, nil
 	}
 
+	var notifyDirtyClient *ClientConn
+	if fromInteractiveClient && s.clearOnInput && s.state != "" && isHumanKeyboardInput(data) {
+		s.state = ""
+		s.stateMessage = ""
+		s.stateUpdatedAt = time.Time{}
+		s.clearOnInput = false
+		if s.client != nil && s.composited {
+			notifyDirtyClient = s.client
+		}
+	}
+
 	s.vt.SnoopClientInput(data)
 	s.generation++
 	s.lastActiveAt = time.Now()
@@ -794,6 +832,9 @@ func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo bool) (
 	_, err := s.ptmx.Write(data)
 	s.ptmxWriteMu.Unlock()
 
+	if notifyDirtyClient != nil {
+		notifyDirtyClient.notifyCompositeDirty()
+	}
 	if hasSnooped {
 		s.daemon.observeSnoopedProfile(snooped)
 	}
@@ -804,6 +845,104 @@ func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo bool) (
 		return s.Info(), nil
 	}
 	return protocol.SessionInfo{}, nil
+}
+
+// isHumanKeyboardInput reports whether data contains interactive user input
+// rather than consisting solely of terminal focus events (\x1b[I, \x1b[O) or
+// automatic terminal capability/query replies (DA, CPR/DSR, DECRPM, OSC/DCS/APC).
+func isHumanKeyboardInput(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	i := 0
+	for i < len(data) {
+		if data[i] != 0x1b || i+1 >= len(data) {
+			return true
+		}
+		switch data[i+1] {
+		case '[':
+			// Focus-in (\x1b[I) and focus-out (\x1b[O) events are not human keystrokes.
+			if i+2 < len(data) && (data[i+2] == 'I' || data[i+2] == 'O') {
+				i += 3
+				continue
+			}
+			// Scan CSI sequence: ESC [ <params 0x30-0x3f>* <intermediates 0x20-0x2f>* <final 0x40-0x7e>
+			j := i + 2
+			paramStart := j
+			for j < len(data) && data[j] >= 0x30 && data[j] <= 0x3f {
+				j++
+			}
+			params := data[paramStart:j]
+			interStart := j
+			for j < len(data) && data[j] >= 0x20 && data[j] <= 0x2f {
+				j++
+			}
+			inter := data[interStart:j]
+			if j >= len(data) || data[j] < 0x40 || data[j] > 0x7e {
+				return true
+			}
+			final := data[j]
+			if isTerminalCSIReply(params, inter, final) {
+				i = j + 1
+				continue
+			}
+			return true
+
+		case ']':
+			// OSC reply terminated by BEL (\x07) or ST (\x1b\\).
+			end := findOSCOrSTEnd(data, i+2, true)
+			if end < 0 {
+				return true
+			}
+			i = end
+			continue
+
+		case 'P', '_':
+			// DCS (e.g. XTVERSION \x1bP>|...) or APC (e.g. Kitty ack \x1b_G...) terminated by ST (\x1b\\).
+			end := findOSCOrSTEnd(data, i+2, false)
+			if end < 0 {
+				return true
+			}
+			i = end
+			continue
+
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func isTerminalCSIReply(params, inter []byte, final byte) bool {
+	hasPrivate := len(params) > 0 && (params[0] == '?' || params[0] == '>' || params[0] == '=')
+	switch final {
+	case 'c':
+		return hasPrivate // DA1 (\x1b[?...c) / DA2 (\x1b[>...c)
+	case 'R', 'n':
+		return len(inter) == 0 // CPR (\x1b[row;colR) / DSR (\x1b[0n)
+	case 'y':
+		return len(inter) == 1 && inter[0] == '$' // DECRPM (\x1b[?...$y)
+	case 'u':
+		return len(params) > 0 && params[0] == '?' // Kitty keyboard query reply (\x1b[?<flags>u)
+	case 'S':
+		return len(params) > 0 && params[0] == '?' // XTSMGRAPHICS reply (\x1b[?...S)
+	case 't':
+		return len(inter) == 0 && len(params) > 0 && params[0] >= '0' && params[0] <= '9' // XTWINOPS report
+	default:
+		return false
+	}
+}
+
+func findOSCOrSTEnd(data []byte, start int, allowBEL bool) int {
+	for j := start; j < len(data); j++ {
+		if allowBEL && data[j] == '\a' {
+			return j + 1
+		}
+		if data[j] == 0x1b && j+1 < len(data) && data[j+1] == '\\' {
+			return j + 2
+		}
+	}
+	return -1
 }
 
 // Resize updates PTY window size (including pixel dimensions) and reflows the shadow VT.
@@ -877,6 +1016,7 @@ func (s *Session) Attach(c *ClientConn, sz protocol.WinSize, replayLines int) (p
 
 	if sz.Rows > 0 && sz.Cols > 0 {
 		s.resizeLocked(sz)
+		c.setSize(sz)
 	}
 
 	if replayLines <= 0 {
@@ -896,6 +1036,7 @@ func (s *Session) Attach(c *ClientConn, sz protocol.WinSize, replayLines int) (p
 	s.lastSeenGen = s.vt.Generation
 	s.lastSeenBell = s.vt.BellCount
 	s.lastActiveAt = time.Now()
+	c.setAttachedSessionMeta(s.id, s.name, s.vt.Title)
 	info := s.infoLocked()
 
 	c.enqueueJSON(protocol.MsgAttachResp, protocol.AttachResp{
@@ -1130,6 +1271,7 @@ func (s *Session) Restore(c *ClientConn, req protocol.RestoreReq) error {
 	sizeChanged := normSize.Rows > 0 && normSize.Cols > 0 && normSize != s.size
 	if sizeChanged {
 		s.resizeLocked(normSize)
+		c.setSize(normSize)
 	}
 
 	needReplay := req.ForceReplay ||
@@ -1142,6 +1284,7 @@ func (s *Session) Restore(c *ClientConn, req protocol.RestoreReq) error {
 	s.lastSeenGen = s.vt.Generation
 	s.lastSeenBell = s.vt.BellCount
 	s.lastActiveAt = time.Now()
+	c.setAttachedSessionMeta(s.id, s.name, s.vt.Title)
 	info := s.infoLocked()
 	hasKitty := s.vt.HasKittyGraphics()
 
@@ -1211,7 +1354,7 @@ func (s *Session) Info() protocol.SessionInfo {
 
 func (s *Session) infoLocked() protocol.SessionInfo {
 	pid := s.pid
-	fgCmd, procCwd := inspectForegroundProc(s.ptmx, pid)
+	fgPID, fgCmd, procCwd := inspectForegroundProc(s.ptmx, pid)
 	cwd := procCwd
 	if cwd == "" {
 		cwd = s.vt.Cwd
@@ -1221,8 +1364,10 @@ func (s *Session) infoLocked() protocol.SessionInfo {
 	}
 
 	var attachedBy string
+	var clientInfo *protocol.ClientInfo
 	if s.client != nil {
 		attachedBy = s.client.id
+		clientInfo = s.client.infoSnapshot()
 	}
 
 	var unreadOutput, hasBell bool
@@ -1231,31 +1376,86 @@ func (s *Session) infoLocked() protocol.SessionInfo {
 		hasBell = s.vt.BellCount > s.lastSeenBell
 	}
 
-	return protocol.SessionInfo{
-		ID:           s.id,
-		Name:         s.name,
-		PID:          pid,
-		FgCommand:    fgCmd,
-		Cwd:          cwd,
-		Title:        s.vt.Title,
-		Rows:         s.vt.Rows(),
-		Cols:         s.vt.Cols(),
-		InAltScreen:  s.vt.InAltScreen,
-		Attached:     s.client != nil,
-		AttachedBy:   attachedBy,
-		CreatedAt:    s.createdAt,
-		LastActiveAt: s.lastActiveAt,
-		Scrollback:   len(s.vt.Main.Scrollback),
-		Generation:   s.generation,
-		UnreadOutput: unreadOutput,
-		HasBell:      hasBell,
+	var stateUpdatedAt *time.Time
+	if !s.stateUpdatedAt.IsZero() {
+		ts := s.stateUpdatedAt
+		stateUpdatedAt = &ts
 	}
+
+	return protocol.SessionInfo{
+		ID:             s.id,
+		Name:           s.name,
+		PID:            pid,
+		FgPID:          fgPID,
+		FgCommand:      fgCmd,
+		Cwd:            cwd,
+		Title:          s.vt.Title,
+		State:          s.state,
+		StateMessage:   s.stateMessage,
+		StateUpdatedAt: stateUpdatedAt,
+		ClearOnInput:   s.clearOnInput,
+		Rows:           s.vt.Rows(),
+		Cols:           s.vt.Cols(),
+		InAltScreen:    s.vt.InAltScreen,
+		Attached:       s.client != nil,
+		AttachedBy:     attachedBy,
+		Client:         clientInfo,
+		CreatedAt:      s.createdAt,
+		LastActiveAt:   s.lastActiveAt,
+		Scrollback:     len(s.vt.Main.Scrollback),
+		Generation:     s.generation,
+		UnreadOutput:   unreadOutput,
+		HasBell:        hasBell,
+	}
+}
+
+// SetState updates or clears the session's agent/attention state (working,
+// needs_input, idle, or "" to clear) with an optional short detail message and
+// optional auto-clear-on-human-input behavior.
+func (s *Session) SetState(rawState, message string, clearOnInput bool) (protocol.SessionInfo, error) {
+	norm, err := protocol.NormalizeSessionState(rawState)
+	if err != nil {
+		return protocol.SessionInfo{}, err
+	}
+	msg := protocol.SanitizeStateMessage(message)
+
+	s.mu.Lock()
+	if s.exited {
+		s.mu.Unlock()
+		return protocol.SessionInfo{}, errors.New("session has exited")
+	}
+	if norm == protocol.SessionStateNone {
+		s.state = ""
+		s.stateMessage = ""
+		s.stateUpdatedAt = time.Time{}
+		s.clearOnInput = false
+	} else {
+		s.state = norm
+		s.stateMessage = msg
+		s.stateUpdatedAt = time.Now()
+		s.clearOnInput = clearOnInput
+	}
+	var notifyClient *ClientConn
+	if s.client != nil && s.composited {
+		notifyClient = s.client
+	}
+	info := s.infoLocked()
+	s.mu.Unlock()
+
+	if notifyClient != nil {
+		notifyClient.notifyCompositeDirty()
+	}
+	return info, nil
 }
 
 func (s *Session) Rename(newName string) {
 	s.mu.Lock()
 	s.name = newName
+	c := s.client
 	s.mu.Unlock()
+	if c != nil {
+		c.onSessionRenamed(s.id, newName)
+	}
 }
 
 // Kill terminates the session's process group cleanly, escalating from SIGHUP

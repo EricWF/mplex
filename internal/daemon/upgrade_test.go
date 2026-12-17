@@ -132,6 +132,60 @@ func TestRestoreSessionGenerationCompatibility(t *testing.T) {
 	}
 }
 
+func TestSessionSnapshotPreservesState(t *testing.T) {
+	d := New(filepath.Join(t.TempDir(), "m.sock"))
+	sess, err := newSession(d, "s1", "claude", protocol.CreateReq{
+		Cmd:  []string{"/bin/sh"},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	}, d.socketPath)
+	if err != nil {
+		t.Fatalf("newSession: %v", err)
+	}
+	defer sess.Kill()
+
+	info, err := sess.SetState("needs-input", "Approve Bash command", true)
+	if err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+	if info.State != protocol.SessionStateNeedsInput || info.StateMessage != "Approve Bash command" || !info.ClearOnInput || info.StateUpdatedAt == nil {
+		t.Fatalf("unexpected SetState info: %+v", info)
+	}
+
+	if !sess.FreezeForUpgrade() {
+		t.Fatalf("FreezeForUpgrade returned false")
+	}
+	snap := sess.Snapshot()
+	if snap.State != protocol.SessionStateNeedsInput || snap.StateMessage != "Approve Bash command" || !snap.ClearOnInput || snap.StateUpdatedAt.IsZero() {
+		t.Fatalf("Snapshot did not capture state: %+v", snap)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	restored, err := restoreSession(d, snap, r)
+	if err != nil {
+		t.Fatalf("restoreSession: %v", err)
+	}
+	defer func() {
+		_ = restored.wakeR.Close()
+		_ = restored.wakeW.Close()
+	}()
+
+	rInfo := restored.Info()
+	if rInfo.State != protocol.SessionStateNeedsInput || rInfo.StateMessage != "Approve Bash command" || !rInfo.ClearOnInput || rInfo.StateUpdatedAt == nil {
+		t.Fatalf("restored session lost state: %+v", rInfo)
+	}
+	if !rInfo.StateUpdatedAt.Equal(*info.StateUpdatedAt) {
+		t.Fatalf("StateUpdatedAt changed across restore: got %v, want %v", rInfo.StateUpdatedAt, info.StateUpdatedAt)
+	}
+
+	sess.UnfreezeAfterFailedUpgrade()
+}
+
 func sessSnapshotWithVTGen(gen uint64) vt.TerminalSnapshot {
 	term := vt.New(24, 80, 100)
 	term.Generation = gen
