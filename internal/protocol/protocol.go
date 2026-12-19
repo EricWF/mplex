@@ -436,13 +436,14 @@ type HelloReq struct {
 }
 
 type HelloResp struct {
-	ClientID             string `json:"client_id"`
-	DaemonVersion        string `json:"daemon_version,omitempty"`
-	SupportsLiveUpgrade  bool   `json:"supports_live_upgrade,omitempty"`
-	SupportsGuardedSend  bool   `json:"supports_guarded_send,omitempty"`
-	SupportsListClients  bool   `json:"supports_list_clients,omitempty"`
-	SupportsSessionState bool   `json:"supports_session_state,omitempty"`
-	Error                string `json:"error,omitempty"`
+	ClientID               string `json:"client_id"`
+	DaemonVersion          string `json:"daemon_version,omitempty"`
+	SupportsLiveUpgrade    bool   `json:"supports_live_upgrade,omitempty"`
+	SupportsGuardedSend    bool   `json:"supports_guarded_send,omitempty"`
+	SupportsListClients    bool   `json:"supports_list_clients,omitempty"`
+	SupportsSessionState   bool   `json:"supports_session_state,omitempty"`
+	SupportsStructuredSend bool   `json:"supports_structured_send,omitempty"`
+	Error                  string `json:"error,omitempty"`
 }
 
 type ListReq struct{}
@@ -604,9 +605,15 @@ type CaptureResp struct {
 }
 
 type SendReq struct {
-	Target       string  `json:"target"`
-	Data         []byte  `json:"data"`
-	IfGeneration *uint64 `json:"if_generation,omitempty"`
+	Target       string   `json:"target"`
+	Data         []byte   `json:"data,omitempty"`
+	PreKeys      []string `json:"pre_keys,omitempty"`
+	Text         string   `json:"text,omitempty"`
+	Keys         []string `json:"keys,omitempty"`
+	Enter        bool     `json:"enter,omitempty"`
+	Paste        bool     `json:"paste,omitempty"`
+	EnterDelayMs *int     `json:"enter_delay_ms,omitempty"`
+	IfGeneration *uint64  `json:"if_generation,omitempty"`
 }
 
 type SendResp struct {

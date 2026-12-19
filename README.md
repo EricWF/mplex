@@ -132,8 +132,8 @@ mplex state clear -q
 # List all attached interactive terminal windows (PIDs, ancestor terminal PID, TTY, outer window title & display/terminal IDs, displayed/focused sessions)
 mplex clients --json
 
-# Create detached sessions with structured metadata output
-mplex new api -d -c ~/projects/api --json -- npm run dev
+# Create detached sessions with structured metadata output (optional --rows/--cols)
+mplex new api -d -c ~/projects/api --rows 40 --cols 140 --json -- npm run dev
 
 # Read live screen or scrollback output from any session (soft-wrapped lines joined by default)
 mplex capture api --scrollback --lines 100
@@ -148,8 +148,10 @@ mplex wait api --match "listening on :8080" --timeout 30s --json
 mplex wait api --idle 2s --json
 mplex wait build --exit --timeout 5m --json
 
-# Send commands or special keys to a session without detaching/stealing the user's window
-mplex send api "npm test" --enter
+# Send commands or mode-aware keys (DECCKM, Kitty CSI u, modifyOtherKeys) without detaching/stealing the user's window
+mplex send api "npm test" --enter                  # --enter is paced separately from text for Ink/Claude Code TUIs
+mplex send api --key shift-tab --key shift-enter   # supports shift-enter, shift-tab, alt-enter, opt-*, f1-f12
+mplex send api --pre-key esc ":wq" --enter         # send keys before text, or --paste for bracketed paste (?2004h)
 mplex send api --key ctrl-c --json
 # Guarded send: only write if session generation still matches the captured value (atomic check under session lock)
 mplex send api "yes" --enter --if-generation 42

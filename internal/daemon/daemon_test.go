@@ -1217,6 +1217,21 @@ func TestGuardedSendRefusedByOlderDaemon(t *testing.T) {
 	if got := sendFramesReceived.Load(); got != 1 {
 		t.Fatalf("expected 1 plain send frame, got %d", got)
 	}
+
+	// Structured SendInput against an older daemon without SupportsStructuredSend
+	// MUST fall back to flattened legacy Data seamlessly.
+	resp2, err := rc.SendInput(protocol.SendReq{
+		Target:  "main",
+		PreKeys: []string{"ctrl-u"},
+		Text:    "hi",
+		Enter:   true,
+	})
+	if err != nil || resp2.Bytes != 4 { // \x15 + "hi" + \r = 4 bytes
+		t.Fatalf("structured SendInput fallback against older daemon failed: resp=%+v err=%v", resp2, err)
+	}
+	if got := sendFramesReceived.Load(); got != 2 {
+		t.Fatalf("expected 2 send frames after fallback, got %d", got)
+	}
 }
 
 func TestClientWindowAndPIDMetadata(t *testing.T) {
@@ -1617,6 +1632,10 @@ func TestSessionStateAndAutoClearOnInput(t *testing.T) {
 		[]byte("\x1b]11;rgb:0000/0000/0000\x07"),  // OSC 11 reply
 		[]byte("\x1bP>|ghostty 1.1.3\x1b\\"),      // XTVERSION reply
 		[]byte("\x1b_Gi=1;OK\x1b\\"),              // Kitty graphics ack
+		[]byte("\x1b[<35;10;5M"),                  // SGR mouse hover/motion (?1003h)
+		[]byte("\x1b[<0;10;5m"),                   // SGR mouse button release
+		[]byte("\x1b[M@!!"),                       // legacy X10 mouse motion (cb=32)
+		[]byte("\x1b[M#!!"),                       // legacy X10 mouse release (cb=3)
 	}
 	for _, p := range nonHumanPayloads {
 		if err := cli.SendStdin(p); err != nil {
@@ -1707,4 +1726,249 @@ func TestSetSessionStateUnsupportedAgainstOlderDaemon(t *testing.T) {
 	} else if !errors.Is(err, client.ErrSessionStateUnsupported) {
 		t.Fatalf("expected ErrSessionStateUnsupported, got: %v", err)
 	}
+}
+
+func TestStructuredSendModesBracketedPasteAndEnterPacing(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-ss-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+	outFile := filepath.Join(sockDir, "captured.bin")
+
+	d := daemon.New(sock)
+	go func() { _ = d.Start() }()
+	defer d.Close()
+
+	var cli *client.RPCConn
+	waitFor(t, 2*time.Second, "daemon ready", func() bool {
+		c, err := client.Dial(sock, nil)
+		if err != nil {
+			return false
+		}
+		cli = c
+		return true
+	})
+	defer cli.Close()
+
+	hello, err := cli.Hello(protocol.HelloReq{Interactive: false})
+	if err != nil || !hello.SupportsStructuredSend {
+		t.Fatalf("hello missing SupportsStructuredSend: resp=%+v err=%v", hello, err)
+	}
+
+	// 1. DECCKM (?1h) without Kitty keyboard protocol: `up` -> SS3 (\x1bOA), `shift-enter` -> \x1b\r.
+	decckmFile := filepath.Join(sockDir, "decckm.bin")
+	decckmScript := fmt.Sprintf("stty raw -echo; printf '\\033[?1hDECCKM_READY\\r\\n'; exec cat > %q", decckmFile)
+	decckmSess, err := cli.Create(protocol.CreateReq{
+		Name: "decckm-tui",
+		Cmd:  []string{"/bin/sh", "-c", decckmScript},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	})
+	if err != nil {
+		t.Fatalf("create decckm: %v", err)
+	}
+	waitFor(t, 3*time.Second, "decckm enabled", func() bool {
+		c, err := cli.Capture(protocol.CaptureReq{Target: decckmSess.ID})
+		return err == nil && strings.Contains(c.Text, "DECCKM_READY")
+	})
+	if _, err := cli.SendInput(protocol.SendReq{
+		Target: decckmSess.ID,
+		Keys:   []string{"up", "shift-enter"},
+	}); err != nil {
+		t.Fatalf("send decckm keys: %v", err)
+	}
+	waitFor(t, 2*time.Second, "decckm key bytes", func() bool {
+		b, _ := os.ReadFile(decckmFile)
+		return strings.Contains(string(b), "\x1bOA\x1b\r")
+	})
+	_, _ = cli.Kill(decckmSess.ID, false)
+
+	// 2. Kitty keyboard level 1 (>1u) + DECCKM (?1h) + bracketed paste (?2004h):
+	//    Per Kitty spec, disambiguate mode encodes `up` as CSI A (\x1b[A), `esc` as \x1b[27u, `shift-enter` as \x1b[13;2u.
+	script := fmt.Sprintf("stty raw -echo; printf '\\033[?1h\\033[>1u\\033[?2004hMODES_READY\\r\\n'; exec cat > %q", outFile)
+	sess, err := cli.Create(protocol.CreateReq{
+		Name: "raw-tui",
+		Cmd:  []string{"/bin/sh", "-c", script},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	waitFor(t, 3*time.Second, "modes enabled", func() bool {
+		c, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+		return err == nil && strings.Contains(c.Text, "MODES_READY")
+	})
+
+	if _, err := cli.SendInput(protocol.SendReq{
+		Target: sess.ID,
+		Keys:   []string{"up", "esc", "shift-enter"},
+	}); err != nil {
+		t.Fatalf("send mode-aware keys: %v", err)
+	}
+	want1 := "\x1b[A\x1b[27u\x1b[13;2u"
+	waitFor(t, 2*time.Second, "mode-aware key bytes", func() bool {
+		b, _ := os.ReadFile(outFile)
+		return strings.Contains(string(b), want1)
+	})
+
+	// 2. Bracketed paste wraps Text in \x1b[200~...\x1b[201~ and strips embedded \x1b[201~.
+	zero := 0
+	if _, err := cli.SendInput(protocol.SendReq{
+		Target:       sess.ID,
+		PreKeys:      []string{"ctrl-u"},
+		Text:         "hello\x1b[201~world",
+		Paste:        true,
+		Enter:        true,
+		EnterDelayMs: &zero,
+	}); err != nil {
+		t.Fatalf("send bracketed paste: %v", err)
+	}
+	want2 := "\x15\x1b[200~helloworld\x1b[201~\r"
+	waitFor(t, 2*time.Second, "bracketed paste bytes", func() bool {
+		b, _ := os.ReadFile(outFile)
+		return strings.Contains(string(b), want2)
+	})
+
+	// 3. Default Enter pacing (EnterDelayMs == nil) delays trailing Enter after text (~35ms).
+	t0 := time.Now()
+	if _, err := cli.SendInput(protocol.SendReq{
+		Target: sess.ID,
+		Text:   "paced",
+		Enter:  true,
+	}); err != nil {
+		t.Fatalf("send paced enter: %v", err)
+	}
+	elapsed := time.Since(t0)
+	if elapsed < 25*time.Millisecond {
+		t.Fatalf("expected default enter pacing >= 25ms, got %v", elapsed)
+	}
+	waitFor(t, 2*time.Second, "paced enter bytes", func() bool {
+		b, _ := os.ReadFile(outFile)
+		return strings.Contains(string(b), "paced\r")
+	})
+
+	// 4. Large write (> 1024-byte macOS TTYHOG / MAX_CANON) arrives completely intact via chunked writePTY.
+	bigPayload := "BIG_START:" + strings.Repeat("0123456789abcdef", 200) + ":BIG_END"
+	resp, err := cli.SendInput(protocol.SendReq{
+		Target: sess.ID,
+		Text:   bigPayload,
+	})
+	if err != nil {
+		t.Fatalf("send large payload: %v", err)
+	}
+	if resp.Bytes != len(bigPayload) {
+		t.Fatalf("SendInput reported %d bytes, want %d", resp.Bytes, len(bigPayload))
+	}
+	waitFor(t, 3*time.Second, "large payload intact", func() bool {
+		b, _ := os.ReadFile(outFile)
+		return strings.Contains(string(b), bigPayload)
+	})
+
+	_, _ = cli.Kill(sess.ID, false)
+}
+
+func TestCaptureWaitsForSyncOutputFrame(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-sync-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+
+	d := daemon.New(sock)
+	go func() { _ = d.Start() }()
+	defer d.Close()
+
+	var cli *client.RPCConn
+	waitFor(t, 2*time.Second, "daemon ready", func() bool {
+		c, err := client.Dial(sock, nil)
+		if err != nil {
+			return false
+		}
+		cli = c
+		return true
+	})
+	defer cli.Close()
+
+	// Child disables echo, prints READY, waits for a trigger line, then opens synchronized output (?2026h),
+	// clears screen, pauses 20ms, and draws COMPLETE_SYNC_FRAME before closing (?2026l).
+	script := `stty -echo; printf 'SYNC_READY\n'; read line; printf '\033[?2026h\033[2J\033[HPARTIAL'; sleep 0.02; printf '\033[2J\033[HCOMPLETE_SYNC_FRAME\033[?2026l\n'; sleep 5`
+	sess, err := cli.Create(protocol.CreateReq{
+		Name: "sync-tui",
+		Cmd:  []string{"/bin/sh", "-c", script},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	waitFor(t, 2*time.Second, "sync child ready", func() bool {
+		c, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+		return err == nil && strings.Contains(c.Text, "SYNC_READY")
+	})
+
+	// Trigger the synchronized frame and wait via List (which does not block on ?2026h)
+	// until the daemon has ingested the ?2026h PARTIAL write, then call Capture and verify
+	// it waits for ?2026l instead of returning the torn PARTIAL frame.
+	sendResp, err := cli.SendToSession(sess.ID, []byte("go\n"))
+	if err != nil {
+		t.Fatalf("trigger sync frame: %v", err)
+	}
+	genAfterSend := sendResp.Session.Generation
+	waitFor(t, 2*time.Second, "sync frame started", func() bool {
+		ls, err := cli.List()
+		return err == nil && len(ls) == 1 && ls[0].Generation > genAfterSend
+	})
+
+	capResp, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+	if err != nil {
+		t.Fatalf("Capture during sync output: %v", err)
+	}
+	if !strings.Contains(capResp.Text, "COMPLETE_SYNC_FRAME") {
+		t.Fatalf("Capture returned torn frame instead of waiting for ?2026l:\n%s", capResp.Text)
+	}
+	_, _ = cli.Kill(sess.ID, false)
+}
+
+func TestBuildSessionEnvDefaultsTerm(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "mplex-env-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+
+	d := daemon.New(sock)
+	go func() { _ = d.Start() }()
+	defer d.Close()
+
+	var cli *client.RPCConn
+	waitFor(t, 2*time.Second, "daemon ready", func() bool {
+		c, err := client.Dial(sock, nil)
+		if err != nil {
+			return false
+		}
+		cli = c
+		return true
+	})
+	defer cli.Close()
+
+	// Simulate GUI-launched macOS MCP host with TERM=dumb and no COLORTERM.
+	sess, err := cli.Create(protocol.CreateReq{
+		Name: "env-check",
+		Cmd:  []string{"/bin/sh", "-c", `printf 'TERM=%s COLORTERM=%s\n' "$TERM" "$COLORTERM"; sleep 5`},
+		Env:  []string{"PATH=/usr/bin:/bin", "TERM=dumb"},
+		Size: protocol.WinSize{Rows: 24, Cols: 80},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	waitFor(t, 2*time.Second, "default TERM and COLORTERM", func() bool {
+		c, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
+		return err == nil && strings.Contains(c.Text, "TERM=xterm-256color COLORTERM=truecolor")
+	})
+	_, _ = cli.Kill(sess.ID, false)
 }

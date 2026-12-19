@@ -3520,3 +3520,82 @@ cleared:
 		t.Fatalf("expected cleared bg-worker state, got %+v", clearedBG)
 	}
 }
+
+func TestSendStructuredAndNewSizeEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "mplex")
+	sock := shortTempSock(t)
+
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+	defer func() {
+		_ = exec.Command(bin, "--socket", sock, "kill", "--all").Run()
+	}()
+
+	cleanEnv := append(os.Environ(),
+		"SHELL=/bin/sh",
+		"TERM=xterm-256color",
+		"MPLEX_SESSION=",
+		"MPLEX_SESSION_ID=",
+		"MPLEX_SOCKET=",
+		"MPLEX_NO_UPDATE_CHECK=1",
+	)
+	runCLI := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command(bin, append([]string{"--socket", sock}, args...)...)
+		cmd.Env = cleanEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("mplex %v failed: %v\n%s", args, err, out)
+		}
+		return out
+	}
+
+	// 1. Detached `mplex new` honors --rows and --cols.
+	newOut := runCLI("new", "sized", "-d", "--rows", "35", "--cols", "132", "--json", "--", "/bin/sh")
+	var created protocol.SessionInfo
+	if err := json.Unmarshal(newOut, &created); err != nil {
+		t.Fatalf("unmarshal new json: %v\n%s", err, newOut)
+	}
+	if created.Rows != 35 || created.Cols != 132 {
+		t.Fatalf("expected 35x132 session, got %dx%d", created.Rows, created.Cols)
+	}
+
+	// 2. Unquoted hyphenated text (e.g. `printf -v` or `echo -n ...` / `ls -la`) must NOT fail flag parsing!
+	runCLI("send", "sized", "echo", "HYPHEN_OK", "-n", "--enter", "--enter-delay", "0s", "--json")
+	runCLI("send", "sized", "ls", "-la", "/dev/null", "--enter", "--json")
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		capOut := string(runCLI("capture", "sized"))
+		if strings.Contains(capOut, "HYPHEN_OK") && strings.Contains(capOut, "/dev/null") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if capOut := string(runCLI("capture", "sized")); !strings.Contains(capOut, "HYPHEN_OK") || !strings.Contains(capOut, "/dev/null") {
+		t.Fatalf("hyphenated send output missing:\n%s", capOut)
+	}
+
+	// 3. --pre-key clears partial input before sending new text + --enter, and --key shift-enter succeeds.
+	runCLI("send", "sized", "GARBAGE_TO_CLEAR", "--json")
+	runCLI("send", "sized", "--pre-key", "ctrl-u", "echo PREKEY_CLEARED_OK", "--enter", "--enter-delay", "0s", "--json")
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		capOut := string(runCLI("capture", "sized"))
+		if strings.Contains(capOut, "PREKEY_CLEARED_OK") {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if capOut := string(runCLI("capture", "sized")); !strings.Contains(capOut, "PREKEY_CLEARED_OK") {
+		t.Fatalf("pre-key send output missing:\n%s", capOut)
+	}
+
+	keyOut := runCLI("send", "sized", "--key", "shift-enter", "--json")
+	var keyResp protocol.SendResp
+	if err := json.Unmarshal(keyOut, &keyResp); err != nil || keyResp.Bytes == 0 {
+		t.Fatalf("unexpected shift-enter response: %s (err=%v)", keyOut, err)
+	}
+}

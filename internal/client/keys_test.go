@@ -33,7 +33,16 @@ func TestParseSendKey(t *testing.T) {
 		{"ctrl-\\", []byte{0x1c}},
 		{"ctrl-space", []byte{0x00}},
 		{"alt-x", []byte{0x1b, 'x'}},
+		{"opt-x", []byte{0x1b, 'x'}},
 		{"M-b", []byte{0x1b, 'b'}},
+		{"shift-enter", []byte("\x1b\r")},
+		{"alt-enter", []byte("\x1b\r")},
+		{"shift-tab", []byte("\x1b[Z")},
+		{"btab", []byte("\x1b[Z")},
+		{"ctrl-up", []byte("\x1b[1;5A")},
+		{"opt-left", []byte("\x1b[1;3D")},
+		{"f1", []byte("\x1bOP")},
+		{"f12", []byte("\x1b[24~")},
 	}
 	for _, tc := range tests {
 		got, err := ParseSendKey(tc.spec)
@@ -46,7 +55,7 @@ func TestParseSendKey(t *testing.T) {
 		}
 	}
 
-	invalid := []string{"", "ctrl-123", "alt-enter", "unknown-key"}
+	invalid := []string{"", "ctrl-123", "unknown-key", "f13"}
 	for _, spec := range invalid {
 		if got, err := ParseSendKey(spec); err == nil {
 			t.Errorf("ParseSendKey(%q) = %x, expected error", spec, got)

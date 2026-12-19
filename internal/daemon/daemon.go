@@ -515,12 +515,13 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 		c.setHello(req, peerPID(c.conn))
 		d.observeClientHello(req)
 		c.enqueueJSON(protocol.MsgHelloResp, protocol.HelloResp{
-			ClientID:             c.id,
-			DaemonVersion:        d.Version,
-			SupportsLiveUpgrade:  true,
-			SupportsGuardedSend:  true,
-			SupportsListClients:  true,
-			SupportsSessionState: true,
+			ClientID:               c.id,
+			DaemonVersion:          d.Version,
+			SupportsLiveUpgrade:    true,
+			SupportsGuardedSend:    true,
+			SupportsListClients:    true,
+			SupportsSessionState:   true,
+			SupportsStructuredSend: true,
 		})
 
 	case protocol.MsgListReq:
@@ -809,17 +810,18 @@ func (d *Daemon) dispatchFrame(c *ClientConn, frame protocol.Frame) {
 			})
 			return
 		}
-		info, err := sess.SendInput(req.Data, req.IfGeneration)
+		info, written, err := sess.SendStructured(req)
 		if err != nil {
 			c.enqueueJSON(protocol.MsgSendResp, protocol.SendResp{
 				Session: info,
+				Bytes:   written,
 				Error:   err.Error(),
 			})
 			return
 		}
 		c.enqueueJSON(protocol.MsgSendResp, protocol.SendResp{
 			Session: info,
-			Bytes:   len(req.Data),
+			Bytes:   written,
 		})
 
 	case protocol.MsgFollowReq:

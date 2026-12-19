@@ -30,6 +30,12 @@ func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgPID int, fgCmd str
 
 	if kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err == nil && kp != nil {
 		fgCmd = strings.TrimSpace(unix.ByteSliceToString(kp.Proc.P_comm[:]))
+	} else if fallbackPID > 0 && pid != fallbackPID {
+		// Foreground pgrp leader exited while a child stays in the pgrp: fall back to session leader.
+		pid = fallbackPID
+		if kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err == nil && kp != nil {
+			fgCmd = strings.TrimSpace(unix.ByteSliceToString(kp.Proc.P_comm[:]))
+		}
 	}
 	return pid, fgCmd, ""
 }

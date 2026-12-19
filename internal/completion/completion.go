@@ -147,6 +147,8 @@ complete -c mplex -n __mplex_needs_command -a '(__mplex_sessions)'
 # new
 complete -c mplex -n '__mplex_using_command new n' -s d -d 'Create session detached'
 complete -c mplex -n '__mplex_using_command new n' -s c -r -a '(__fish_complete_directories)' -d 'Starting working directory'
+complete -c mplex -n '__mplex_using_command new n' -l rows -r -d 'Initial terminal rows (detached)'
+complete -c mplex -n '__mplex_using_command new n' -l cols -r -d 'Initial terminal columns (detached)'
 complete -c mplex -n '__mplex_using_command new n' -l json -d 'Create detached and output JSON'
 complete -c mplex -n '__mplex_using_command new n' -l socket -r -F -d 'Daemon Unix socket path'
 complete -c mplex -n '__mplex_using_command new n' -l key -r -d 'Switcher trigger key'
@@ -225,8 +227,11 @@ complete -c mplex -n '__mplex_using_command capture read logs' -l socket -r -F -
 complete -c mplex -n '__mplex_using_command capture read logs' -a '(__mplex_sessions)'
 
 # send
-complete -c mplex -n '__mplex_using_command send write' -l enter -d 'Append Enter after input'
-complete -c mplex -n '__mplex_using_command send write' -l key -r -a 'enter tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-z ctrl-l' -d 'Special key to send'
+complete -c mplex -n '__mplex_using_command send write' -l enter -d 'Press Enter after input (paced separately from text)'
+complete -c mplex -n '__mplex_using_command send write' -l enter-delay -r -d 'Delay between text and trailing --enter (default 35ms)'
+complete -c mplex -n '__mplex_using_command send write' -l paste -d 'Wrap text in bracketed paste when session supports it'
+complete -c mplex -n '__mplex_using_command send write' -l pre-key -r -a 'enter shift-enter alt-enter tab shift-tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-u ctrl-z ctrl-l f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12' -d 'Special key to send before text'
+complete -c mplex -n '__mplex_using_command send write' -l key -r -a 'enter shift-enter alt-enter tab shift-tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-u ctrl-z ctrl-l f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12' -d 'Special key to send after text'
 complete -c mplex -n '__mplex_using_command send write' -l stdin -d 'Read raw input from stdin'
 complete -c mplex -n '__mplex_using_command send write' -l if-generation -r -d 'Only send if session generation equals N'
 complete -c mplex -n '__mplex_using_command send write' -l json -d 'Output result as JSON'
@@ -415,6 +420,8 @@ _mplex() {
                     _arguments \
                         '-d[Create session detached]' \
                         '-c[Starting working directory]:directory:_directories' \
+                        '--rows=[Initial terminal rows (detached)]:rows:' \
+                        '--cols=[Initial terminal columns (detached)]:cols:' \
                         '--json[Create detached and output JSON]' \
                         '--socket=[Daemon Unix socket path]:socket file:_files' \
                         '--key=[Switcher trigger key]:key spec:' \
@@ -508,8 +515,11 @@ _mplex() {
                     ;;
                 send|write)
                     _arguments \
-                        '--enter[Append Enter after input]' \
-                        '*--key=[Special key to send]:key:(enter tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-z ctrl-l)' \
+                        '--enter[Press Enter after input (paced separately from text)]' \
+                        '--enter-delay=[Delay between text and trailing --enter]:duration:' \
+                        '--paste[Wrap text in bracketed paste when session supports it]' \
+                        '*--pre-key=[Special key to send before text]:key:(enter shift-enter alt-enter tab shift-tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-u ctrl-z ctrl-l f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12)' \
+                        '*--key=[Special key to send after text]:key:(enter shift-enter alt-enter tab shift-tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-u ctrl-z ctrl-l f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12)' \
                         '--stdin[Read raw input from stdin]' \
                         '--if-generation=[Only send if session generation equals N]:generation:' \
                         '--json[Output result as JSON]' \
@@ -691,9 +701,9 @@ _mplex_completions() {
             fi
             return 0
             ;;
-        --key)
+        --key|--pre-key)
             if [[ "$subcmd" == "send" || "$subcmd" == "write" ]]; then
-                COMPREPLY=( $(compgen -W "enter tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-z ctrl-l" -- "$cur") )
+                COMPREPLY=( $(compgen -W "enter shift-enter alt-enter tab shift-tab esc space bs up down left right home end pgup pgdn del ctrl-c ctrl-d ctrl-u ctrl-z ctrl-l f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -W "ctrl-\\ ctrl-space ctrl-] alt-s none" -- "$cur") )
             fi
@@ -724,7 +734,7 @@ _mplex_completions() {
     local complete_sessions=0
     case "$subcmd" in
         new|n)
-            flags="-d -c --json --socket --key"
+            flags="-d -c --rows --cols --json --socket --key"
             ;;
         attach|a)
             flags="--create --pick --socket --key"
@@ -771,7 +781,7 @@ _mplex_completions() {
             complete_sessions=1
             ;;
         send|write)
-            flags="--enter --key --stdin --if-generation --json --socket"
+            flags="--enter --enter-delay --paste --pre-key --key --stdin --if-generation --json --socket"
             complete_sessions=1
             ;;
         follow)

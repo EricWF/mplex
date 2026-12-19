@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,6 +86,18 @@ func (s *Server) toolDefinitions() []ToolDef {
 							"type": "string",
 						},
 					},
+					"rows": map[string]any{
+						"type":        "integer",
+						"description": "Optional initial terminal height in rows (default 24).",
+						"minimum":     1,
+						"maximum":     65535,
+					},
+					"cols": map[string]any{
+						"type":        "integer",
+						"description": "Optional initial terminal width in columns (default 80).",
+						"minimum":     1,
+						"maximum":     65535,
+					},
 				},
 				"additionalProperties": false,
 			},
@@ -121,7 +132,7 @@ func (s *Server) toolDefinitions() []ToolDef {
 		},
 		{
 			Name:        "send_input",
-			Description: "Send text and/or special keys (such as enter, ctrl-c, ctrl-d, esc, tab, up, down) to a running mplex session without attaching or disrupting the user's window.",
+			Description: "Send text and/or mode-aware special keys (enter, shift-enter, alt-enter, tab, shift-tab, esc, ctrl-c, up/down/left/right, opt-*, f1-f12) to a running mplex session without attaching or disrupting the user's window. Automatically adapts keys to active VT modes (DECCKM, Kitty CSI u, modifyOtherKeys) and paces trailing enter separately from text.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -129,20 +140,37 @@ func (s *Server) toolDefinitions() []ToolDef {
 						"type":        "string",
 						"description": "Session name or ID to receive the input.",
 					},
+					"pre_keys": map[string]any{
+						"type":        "array",
+						"description": "Optional list of special key names to send BEFORE text (e.g. [\"esc\"], [\"ctrl-u\"]).",
+						"items": map[string]any{
+							"type": "string",
+						},
+					},
 					"text": map[string]any{
 						"type":        "string",
 						"description": "Literal text to write to the session's PTY.",
 					},
 					"keys": map[string]any{
 						"type":        "array",
-						"description": "Optional list of special key names to send after text (e.g. [\"ctrl-c\"], [\"up\", \"enter\"]).",
+						"description": "Optional list of special key names to send AFTER text (e.g. [\"ctrl-c\"], [\"shift-enter\"], [\"shift-tab\"], [\"up\", \"enter\"]).",
 						"items": map[string]any{
 							"type": "string",
 						},
 					},
+					"paste": map[string]any{
+						"type":        "boolean",
+						"description": "Wrap text in bracketed paste sequences (\\x1b[200~...\\x1b[201~) when the session has bracketed paste enabled.",
+					},
 					"enter": map[string]any{
 						"type":        "boolean",
-						"description": "Append a carriage return (Enter) after text and keys.",
+						"description": "Press Enter after text and keys (paced separately from preceding text so TUIs submit reliably instead of treating it as a paste burst).",
+					},
+					"enter_delay_ms": map[string]any{
+						"type":        "integer",
+						"description": "Optional delay in milliseconds between preceding text and trailing enter (default 35ms; 0 disables delay).",
+						"minimum":     0,
+						"maximum":     2000,
 					},
 					"if_generation": map[string]any{
 						"type":        "integer",
@@ -385,9 +413,14 @@ func (s *Server) toolCreateSession(rawArgs json.RawMessage) CallToolResult {
 		Name string   `json:"name"`
 		Cwd  string   `json:"cwd"`
 		Cmd  []string `json:"cmd"`
+		Rows int      `json:"rows"`
+		Cols int      `json:"cols"`
 	}
 	if err := decodeParams(rawArgs, &args); err != nil {
 		return toolError(fmt.Sprintf("invalid arguments: %v", err))
+	}
+	if args.Rows < 0 || args.Cols < 0 || args.Rows > 65535 || args.Cols > 65535 {
+		return toolError("rows and cols must be between 1 and 65535")
 	}
 
 	startDir := args.Cwd
@@ -401,13 +434,22 @@ func (s *Server) toolCreateSession(rawArgs json.RawMessage) CallToolResult {
 	}
 	defer rc.Close()
 
+	rows := uint16(24)
+	if args.Rows > 0 {
+		rows = uint16(args.Rows)
+	}
+	cols := uint16(80)
+	if args.Cols > 0 {
+		cols = uint16(args.Cols)
+	}
+
 	sess, err := rc.Create(protocol.CreateReq{
 		Name:       args.Name,
 		Cwd:        startDir,
 		Shell:      os.Getenv("SHELL"),
 		Cmd:        args.Cmd,
 		Env:        os.Environ(),
-		Size:       protocol.WinSize{Rows: 24, Cols: 80},
+		Size:       protocol.WinSize{Rows: rows, Cols: cols},
 		Scrollback: s.scrollback,
 	})
 	if err != nil {
@@ -454,9 +496,12 @@ func (s *Server) toolCaptureSession(rawArgs json.RawMessage) CallToolResult {
 func (s *Server) toolSendInput(rawArgs json.RawMessage) CallToolResult {
 	var args struct {
 		Target       string   `json:"target"`
+		PreKeys      []string `json:"pre_keys"`
 		Text         string   `json:"text"`
 		Keys         []string `json:"keys"`
+		Paste        bool     `json:"paste"`
 		Enter        bool     `json:"enter"`
+		EnterDelayMs *int     `json:"enter_delay_ms"`
 		IfGeneration *uint64  `json:"if_generation"`
 	}
 	if err := decodeParams(rawArgs, &args); err != nil {
@@ -465,23 +510,18 @@ func (s *Server) toolSendInput(rawArgs json.RawMessage) CallToolResult {
 	if strings.TrimSpace(args.Target) == "" {
 		return toolError("target is required")
 	}
-
-	var payload bytes.Buffer
-	if args.Text != "" {
-		payload.WriteString(args.Text)
-	}
-	for _, ks := range args.Keys {
-		b, err := client.ParseSendKey(ks)
-		if err != nil {
+	for _, ks := range args.PreKeys {
+		if _, err := client.ParseSendKey(ks); err != nil {
 			return toolError(err.Error())
 		}
-		payload.Write(b)
 	}
-	if args.Enter {
-		payload.WriteByte('\r')
+	for _, ks := range args.Keys {
+		if _, err := client.ParseSendKey(ks); err != nil {
+			return toolError(err.Error())
+		}
 	}
-	if payload.Len() == 0 {
-		return toolError("nothing to send (provide text, keys, or enter=true)")
+	if args.Text == "" && len(args.PreKeys) == 0 && len(args.Keys) == 0 && !args.Enter {
+		return toolError("nothing to send (provide text, pre_keys, keys, or enter=true)")
 	}
 
 	rc, err := client.Dial(s.socketPath, nil)
@@ -490,12 +530,16 @@ func (s *Server) toolSendInput(rawArgs json.RawMessage) CallToolResult {
 	}
 	defer rc.Close()
 
-	var resp protocol.SendResp
-	if args.IfGeneration != nil {
-		resp, err = rc.SendToSessionIfGeneration(args.Target, payload.Bytes(), *args.IfGeneration)
-	} else {
-		resp, err = rc.SendToSession(args.Target, payload.Bytes())
-	}
+	resp, err := rc.SendInput(protocol.SendReq{
+		Target:       args.Target,
+		PreKeys:      args.PreKeys,
+		Text:         args.Text,
+		Keys:         args.Keys,
+		Paste:        args.Paste,
+		Enter:        args.Enter,
+		EnterDelayMs: args.EnterDelayMs,
+		IfGeneration: args.IfGeneration,
+	})
 	if err != nil {
 		return toolError(err.Error())
 	}

@@ -572,7 +572,7 @@ func (rc *RPCConn) Capture(req protocol.CaptureReq) (protocol.CaptureResp, error
 // send against an older daemon that does not support --if-generation.
 var ErrGuardedSendUnsupported = errors.New("running daemon does not support --if-generation")
 
-func (rc *RPCConn) ensureGuardedSendSupported() error {
+func (rc *RPCConn) ensureHello() (protocol.HelloResp, error) {
 	rc.helloMu.Lock()
 	done := rc.helloDone
 	resp := rc.helloResp
@@ -582,8 +582,16 @@ func (rc *RPCConn) ensureGuardedSendSupported() error {
 		var err error
 		resp, err = rc.Hello(protocol.HelloReq{Interactive: false})
 		if err != nil {
-			return fmt.Errorf("daemon handshake failed: %w", err)
+			return protocol.HelloResp{}, fmt.Errorf("daemon handshake failed: %w", err)
 		}
+	}
+	return resp, nil
+}
+
+func (rc *RPCConn) ensureGuardedSendSupported() error {
+	resp, err := rc.ensureHello()
+	if err != nil {
+		return err
 	}
 	if !resp.SupportsGuardedSend {
 		ver := resp.DaemonVersion
@@ -613,6 +621,75 @@ func (rc *RPCConn) SendToSessionIfGeneration(target string, data []byte, gen uin
 		Target:       target,
 		Data:         data,
 		IfGeneration: &gen,
+	}, protocol.MsgSendResp, &resp)
+	if err == nil && resp.Error != "" {
+		err = errors.New(resp.Error)
+	}
+	return resp, err
+}
+
+// SendInput sends structured text/keys/enter/paste input to a session. When the
+// running daemon supports structured send (v0.7.1+), keys are encoded using the
+// target session's live VT input modes (AppCursorKeys, Kitty CSI u, modifyOtherKeys),
+// text can be bracketed-pasted, and trailing Enter is paced separately so TUIs do
+// not swallow it as a paste burst. Against older daemons, it falls back cleanly to
+// raw legacy bytes.
+func (rc *RPCConn) SendInput(req protocol.SendReq) (protocol.SendResp, error) {
+	hello, err := rc.ensureHello()
+	if err != nil {
+		return protocol.SendResp{}, err
+	}
+	if req.IfGeneration != nil && !hello.SupportsGuardedSend {
+		ver := hello.DaemonVersion
+		if ver == "" {
+			ver = "older version"
+		}
+		return protocol.SendResp{}, fmt.Errorf("%w (%s); run 'mplex reload' or restart the daemon", ErrGuardedSendUnsupported, ver)
+	}
+
+	msgType := byte(protocol.MsgSendReq)
+	if req.IfGeneration != nil {
+		msgType = protocol.MsgSendGuardedReq
+	}
+
+	if hello.SupportsStructuredSend {
+		var resp protocol.SendResp
+		err := rc.call(msgType, req, protocol.MsgSendResp, &resp)
+		if err == nil && resp.Error != "" {
+			err = errors.New(resp.Error)
+		}
+		return resp, err
+	}
+
+	// Legacy fallback for older daemons: flatten PreKeys + Data + Text + Keys + Enter.
+	var flat []byte
+	for _, ks := range req.PreKeys {
+		b, err := ParseSendKey(ks)
+		if err != nil {
+			return protocol.SendResp{}, err
+		}
+		flat = append(flat, b...)
+	}
+	flat = append(flat, req.Data...)
+	if req.Text != "" {
+		flat = append(flat, req.Text...)
+	}
+	for _, ks := range req.Keys {
+		b, err := ParseSendKey(ks)
+		if err != nil {
+			return protocol.SendResp{}, err
+		}
+		flat = append(flat, b...)
+	}
+	if req.Enter {
+		flat = append(flat, '\r')
+	}
+
+	var resp protocol.SendResp
+	err = rc.call(msgType, protocol.SendReq{
+		Target:       req.Target,
+		Data:         flat,
+		IfGeneration: req.IfGeneration,
 	}, protocol.MsgSendResp, &resp)
 	if err == nil && resp.Error != "" {
 		err = errors.New(resp.Error)

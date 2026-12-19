@@ -29,6 +29,12 @@ func inspectForegroundProc(ptmx *os.File, fallbackPID int) (fgPID int, fgCmd str
 
 	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
 		fgCmd = strings.TrimSpace(string(data))
+	} else if fallbackPID > 0 && pid != fallbackPID {
+		// Foreground pgrp leader exited while a child stays in the pgrp: fall back to session leader.
+		pid = fallbackPID
+		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
+			fgCmd = strings.TrimSpace(string(data))
+		}
 	}
 	if link, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid)); err == nil {
 		cwd = link

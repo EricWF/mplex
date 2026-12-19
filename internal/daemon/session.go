@@ -1,11 +1,13 @@
 package daemon
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,7 +21,17 @@ import (
 	"github.com/EricWF/mplex/internal/vt"
 )
 
-const defaultScrollback = 10000
+const (
+	defaultScrollback      = 10000
+	maxPTYWriteChunk       = 256
+	defaultEnterPaceDelay  = 35 * time.Millisecond
+	maxEnterPaceDelay      = 2 * time.Second
+	syncCaptureWaitCap     = 50 * time.Millisecond
+	interactiveWriteCap    = 250 * time.Millisecond
+	programmaticWriteCap   = 5 * time.Second
+	focusEventWriteCap     = 100 * time.Millisecond
+	queryReplyWriteCap     = 250 * time.Millisecond
+)
 
 // SessionSnapshot captures the complete serializable state of a live Session
 // for zero-downtime in-place daemon upgrade via syscall.Exec.
@@ -75,6 +87,7 @@ type Session struct {
 	stateMessage    string
 	stateUpdatedAt  time.Time
 	clearOnInput    bool
+	syncDoneCh      chan struct{}
 	exited          bool
 	exitCode        int
 
@@ -215,6 +228,7 @@ func newSession(d *Daemon, id, name string, req protocol.CreateReq, socketPath s
 		_ = ptmx.Close()
 		return nil, fmt.Errorf("inspect wakeup pipe fd: %w", err)
 	}
+	_ = unix.SetNonblock(ptmxFD, true)
 	_ = unix.SetNonblock(wakeRFD, true)
 
 	termVT := vt.New(rows, cols, scrollback)
@@ -290,6 +304,7 @@ func restoreSession(d *Daemon, snap SessionSnapshot, ptmx *os.File) (*Session, e
 		_ = wakeW.Close()
 		return nil, fmt.Errorf("inspect wakeup pipe fd: %w", err)
 	}
+	_ = unix.SetNonblock(ptmxFD, true)
 	_ = unix.SetNonblock(wakeRFD, true)
 
 	termVT := vt.RestoreTerminal(snap.VT)
@@ -419,9 +434,11 @@ func (s *Session) closeIO() {
 		if !s.frozen.Load() {
 			<-s.readDone
 		}
+		s.ptmxWriteMu.Lock()
 		if s.ptmx != nil {
 			_ = s.ptmx.Close()
 		}
+		s.ptmxWriteMu.Unlock()
 		if s.wakeR != nil {
 			_ = s.wakeR.Close()
 		}
@@ -444,7 +461,10 @@ func buildSessionEnv(clientEnv []string, id, name, socketPath string) []string {
 	if len(base) == 0 {
 		base = os.Environ()
 	}
-	out := make([]string, 0, len(base)+3)
+	out := make([]string, 0, len(base)+6)
+	hasGoodTerm := false
+	hasColorTerm := false
+	hasLocale := false
 	for _, kv := range base {
 		if strings.HasPrefix(kv, "MPLEX_SESSION=") ||
 			strings.HasPrefix(kv, "MPLEX_SESSION_ID=") ||
@@ -452,7 +472,32 @@ func buildSessionEnv(clientEnv []string, id, name, socketPath string) []string {
 			strings.HasPrefix(kv, "MPLEX_CLIENT_ID=") {
 			continue
 		}
+		if strings.HasPrefix(kv, "TERM=") {
+			val := strings.TrimSpace(strings.TrimPrefix(kv, "TERM="))
+			if val == "" || val == "dumb" {
+				// Replace empty/dumb TERM (common in GUI-launched macOS MCP hosts) with xterm-256color.
+				continue
+			}
+			hasGoodTerm = true
+		}
+		if strings.HasPrefix(kv, "COLORTERM=") && strings.TrimSpace(strings.TrimPrefix(kv, "COLORTERM=")) != "" {
+			hasColorTerm = true
+		}
+		if strings.HasPrefix(kv, "LANG=") || strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_CTYPE=") {
+			if _, v, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(v) != "" {
+				hasLocale = true
+			}
+		}
 		out = append(out, kv)
+	}
+	if !hasGoodTerm {
+		out = append(out, "TERM=xterm-256color")
+	}
+	if !hasColorTerm {
+		out = append(out, "COLORTERM=truecolor")
+	}
+	if !hasLocale && runtime.GOOS == "darwin" {
+		out = append(out, "LC_CTYPE=UTF-8")
 	}
 	out = append(out,
 		"MPLEX_SESSION="+name,
@@ -472,12 +517,9 @@ func (s *Session) queryReplyLoop() {
 				s.ptmxWriteMu.Lock()
 				s.mu.Lock()
 				canWrite := !s.exited && !s.frozen.Load() && !s.closing.Load()
-				if canWrite {
-					s.generation++
-				}
 				s.mu.Unlock()
 				if canWrite {
-					_, _ = s.ptmx.Write(reply)
+					_, _ = s.writePTY(reply, queryReplyWriteCap)
 				}
 				s.ptmxWriteMu.Unlock()
 			}
@@ -546,7 +588,7 @@ func (s *Session) readLoop() {
 			continue
 		}
 
-		n, err := s.ptmx.Read(buf)
+		n, err := unix.Read(s.ptmxFD, buf)
 		if n > 0 {
 			s.lastReadUnix.Store(time.Now().UnixNano())
 			chunk := make([]byte, n)
@@ -580,6 +622,10 @@ func (s *Session) readLoop() {
 			prevTitle := s.vt.Title
 			s.vt.Write(chunk)
 			newTitle := s.vt.Title
+			if !s.vt.SyncOutput && s.syncDoneCh != nil {
+				close(s.syncDoneCh)
+				s.syncDoneCh = nil
+			}
 			s.generation++
 			s.lastActiveAt = time.Now()
 			client := s.client
@@ -618,10 +664,14 @@ func (s *Session) readLoop() {
 			}
 		}
 		if err != nil {
-			// On Linux PTY masters, EIO indicates the slave side closed (normal process exit).
-			if errors.Is(err, io.EOF) || errors.Is(err, syscall.EIO) || errors.Is(err, os.ErrClosed) {
-				return
+			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+				continue
 			}
+			// On Linux PTY masters, EIO indicates the slave side closed (normal process exit).
+			return
+		}
+		if n == 0 {
+			// EOF on macOS PTY masters when the slave side closes.
 			return
 		}
 	}
@@ -712,6 +762,10 @@ drained:
 	s.mu.Lock()
 	s.exited = true
 	s.exitCode = exitCode
+	if s.syncDoneCh != nil {
+		close(s.syncDoneCh)
+		s.syncDoneCh = nil
+	}
 	client := s.client
 	name := s.name
 	s.client = nil
@@ -760,6 +814,201 @@ func (s *Session) SendInput(data []byte, ifGeneration *uint64) (protocol.Session
 	return s.writeInput(data, ifGeneration, true, false)
 }
 
+func (s *Session) keyInputModesLocked() protocol.KeyInputModes {
+	var kittyFlags uint32
+	if act := s.vt.Active(); act != nil && len(act.KittyStack) > 0 {
+		kittyFlags = act.KittyStack[len(act.KittyStack)-1]
+	}
+	return protocol.KeyInputModes{
+		AppCursorKeys:   s.vt.AppCursorKeys,
+		KittyFlags:      kittyFlags,
+		ModifyOtherKeys: s.vt.ModifyOtherKeys,
+	}
+}
+
+// SendStructured executes a structured SendReq against the session, encoding
+// PreKeys, Keys, and Enter using the session's live VT keyboard modes,
+// optionally wrapping Text in bracketed paste (?2004h), and pacing a trailing
+// Enter separately from preceding text so TUIs do not treat it as a paste burst.
+func (s *Session) SendStructured(req protocol.SendReq) (protocol.SessionInfo, int, error) {
+	s.ptmxWriteMu.Lock()
+	s.mu.Lock()
+	if s.exited {
+		s.mu.Unlock()
+		s.ptmxWriteMu.Unlock()
+		return protocol.SessionInfo{}, 0, errors.New("session has exited")
+	}
+	if req.IfGeneration != nil && s.generation != *req.IfGeneration {
+		cur := s.generation
+		info := s.infoLocked()
+		s.mu.Unlock()
+		s.ptmxWriteMu.Unlock()
+		return info, 0, fmt.Errorf("%w (expected %d, current %d)", ErrGenerationMismatch, *req.IfGeneration, cur)
+	}
+
+	modes := s.keyInputModesLocked()
+	bracketedPaste := s.vt.BracketedPaste
+
+	var mainBuf bytes.Buffer
+	for _, ks := range req.PreKeys {
+		b, err := protocol.EncodeSendKey(ks, modes)
+		if err != nil {
+			s.mu.Unlock()
+			s.ptmxWriteMu.Unlock()
+			return protocol.SessionInfo{}, 0, err
+		}
+		mainBuf.Write(b)
+	}
+	if len(req.Data) > 0 {
+		mainBuf.Write(req.Data)
+	}
+	if req.Text != "" {
+		if req.Paste && bracketedPaste {
+			// Strip embedded paste-end marker so pasted text cannot escape bracketed paste.
+			clean := strings.ReplaceAll(req.Text, "\x1b[201~", "")
+			mainBuf.WriteString("\x1b[200~")
+			mainBuf.WriteString(clean)
+			mainBuf.WriteString("\x1b[201~")
+		} else {
+			mainBuf.WriteString(req.Text)
+		}
+	}
+	for _, ks := range req.Keys {
+		b, err := protocol.EncodeSendKey(ks, modes)
+		if err != nil {
+			s.mu.Unlock()
+			s.ptmxWriteMu.Unlock()
+			return protocol.SessionInfo{}, 0, err
+		}
+		mainBuf.Write(b)
+	}
+
+	var enterBytes []byte
+	if req.Enter {
+		var err error
+		enterBytes, err = protocol.EncodeSendKey("enter", modes)
+		if err != nil {
+			s.mu.Unlock()
+			s.ptmxWriteMu.Unlock()
+			return protocol.SessionInfo{}, 0, err
+		}
+	}
+
+	mainBytes := mainBuf.Bytes()
+	if len(mainBytes) == 0 && len(enterBytes) == 0 {
+		info := s.infoLocked()
+		s.mu.Unlock()
+		s.ptmxWriteMu.Unlock()
+		return info, 0, nil
+	}
+
+	s.generation++
+	s.lastActiveAt = time.Now()
+	s.mu.Unlock()
+
+	totalWritten := 0
+	var writeErr error
+	if len(mainBytes) > 0 {
+		n, err := s.writePTY(mainBytes, programmaticWriteCap)
+		totalWritten += n
+		writeErr = err
+	}
+	if writeErr == nil && len(enterBytes) > 0 {
+		if len(mainBytes) > 0 {
+			delay := defaultEnterPaceDelay
+			if req.EnterDelayMs != nil {
+				ms := *req.EnterDelayMs
+				if ms < 0 {
+					ms = 0
+				}
+				if d := time.Duration(ms) * time.Millisecond; d > maxEnterPaceDelay {
+					delay = maxEnterPaceDelay
+				} else {
+					delay = d
+				}
+			}
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-s.done:
+					timer.Stop()
+					s.ptmxWriteMu.Unlock()
+					return protocol.SessionInfo{}, totalWritten, errors.New("session closed")
+				}
+			}
+		}
+		n, err := s.writePTY(enterBytes, programmaticWriteCap)
+		totalWritten += n
+		writeErr = err
+	}
+	s.ptmxWriteMu.Unlock()
+
+	if writeErr != nil {
+		return protocol.SessionInfo{}, totalWritten, writeErr
+	}
+	return s.Info(), totalWritten, nil
+}
+
+// writePTY writes data to the non-blocking PTY master fd in small chunks
+// (maxPTYWriteChunk bytes) with POLLOUT waiting and a bounded timeout so macOS's
+// 1024-byte PTY input buffer neither drops bytes on large pastes nor deadlocks
+// the daemon if a child stops reading stdin.
+func (s *Session) writePTY(data []byte, timeout time.Duration) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	deadline := time.Now().Add(timeout)
+	written := 0
+	for written < len(data) {
+		if s.closing.Load() {
+			return written, errors.New("session closed")
+		}
+		chunk := data[written:]
+		if len(chunk) > maxPTYWriteChunk {
+			chunk = chunk[:maxPTYWriteChunk]
+		}
+		n, err := unix.Write(s.ptmxFD, chunk)
+		if n > 0 {
+			written += n
+		}
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return written, fmt.Errorf("pty write timed out after %d/%d bytes (child not reading input)", written, len(data))
+			}
+			waitMs := int(rem / time.Millisecond)
+			if waitMs > 50 {
+				waitMs = 50
+			}
+			if waitMs < 1 {
+				waitMs = 1
+			}
+			pfds := []unix.PollFd{{Fd: int32(s.ptmxFD), Events: unix.POLLOUT}}
+			nPoll, pErr := unix.Poll(pfds, waitMs)
+			if pErr != nil && !errors.Is(pErr, unix.EINTR) {
+				return written, pErr
+			}
+			if nPoll > 0 && pfds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+				return written, syscall.EIO
+			}
+			if nPoll > 0 && pfds[0].Revents&unix.POLLOUT != 0 {
+				// Tiny backoff prevents spin if XNU reports POLLOUT transiently before accepting a chunk.
+				time.Sleep(2 * time.Millisecond)
+			}
+			continue
+		}
+		return written, err
+	}
+	return written, nil
+}
+
 func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo, fromInteractiveClient bool) (protocol.SessionInfo, error) {
 	if len(data) == 0 && ifGeneration == nil {
 		return protocol.SessionInfo{}, nil
@@ -803,33 +1052,39 @@ func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo, fromIn
 		}
 	}
 
-	s.vt.SnoopClientInput(data)
-	s.generation++
-	s.lastActiveAt = time.Now()
 	var snooped outerTermProfile
 	hasSnooped := false
-	if s.daemon != nil {
-		snooped = outerTermProfile{
-			caps:            s.vt.Caps,
-			cellW:           s.vt.CellWidth,
-			cellH:           s.vt.CellHeight,
-			cachedDA1:       s.vt.CachedDA1,
-			cachedDA2:       s.vt.CachedDA2,
-			cachedXTVersion: s.vt.CachedXTVersion,
-			cachedOSC10:     s.vt.CachedOSC10,
-			cachedOSC11:     s.vt.CachedOSC11,
+	if fromInteractiveClient {
+		s.vt.SnoopClientInput(data)
+		if s.daemon != nil {
+			snooped = outerTermProfile{
+				caps:            s.vt.Caps,
+				cellW:           s.vt.CellWidth,
+				cellH:           s.vt.CellHeight,
+				cachedDA1:       s.vt.CachedDA1,
+				cachedDA2:       s.vt.CachedDA2,
+				cachedXTVersion: s.vt.CachedXTVersion,
+				cachedOSC10:     s.vt.CachedOSC10,
+				cachedOSC11:     s.vt.CachedOSC11,
+			}
+			if s.vt.Graphics != nil {
+				snooped.snoopedKittyOK = s.vt.Graphics.SnoopedKittyOK
+			}
+			hasSnooped = snooped.cachedDA1 != "" || snooped.cachedDA2 != "" ||
+				snooped.cachedXTVersion != "" || snooped.cachedOSC10 != "" ||
+				snooped.cachedOSC11 != "" || snooped.snoopedKittyOK ||
+				snooped.cellW > 0 || snooped.cellH > 0
 		}
-		if s.vt.Graphics != nil {
-			snooped.snoopedKittyOK = s.vt.Graphics.SnoopedKittyOK
-		}
-		hasSnooped = snooped.cachedDA1 != "" || snooped.cachedDA2 != "" ||
-			snooped.cachedXTVersion != "" || snooped.cachedOSC10 != "" ||
-			snooped.cachedOSC11 != "" || snooped.snoopedKittyOK ||
-			snooped.cellW > 0 || snooped.cellH > 0
 	}
+	s.generation++
+	s.lastActiveAt = time.Now()
 	s.mu.Unlock()
 
-	_, err := s.ptmx.Write(data)
+	timeout := programmaticWriteCap
+	if fromInteractiveClient {
+		timeout = interactiveWriteCap
+	}
+	_, err := s.writePTY(data, timeout)
 	s.ptmxWriteMu.Unlock()
 
 	if notifyDirtyClient != nil {
@@ -848,8 +1103,9 @@ func (s *Session) writeInput(data []byte, ifGeneration *uint64, wantInfo, fromIn
 }
 
 // isHumanKeyboardInput reports whether data contains interactive user input
-// rather than consisting solely of terminal focus events (\x1b[I, \x1b[O) or
-// automatic terminal capability/query replies (DA, CPR/DSR, DECRPM, OSC/DCS/APC).
+// rather than consisting solely of terminal focus events (\x1b[I, \x1b[O),
+// mouse hover/motion or release reports, or automatic terminal capability/query
+// replies (DA, CPR/DSR, DECRPM, OSC/DCS/APC).
 func isHumanKeyboardInput(data []byte) bool {
 	if len(data) == 0 {
 		return false
@@ -865,6 +1121,16 @@ func isHumanKeyboardInput(data []byte) bool {
 			if i+2 < len(data) && (data[i+2] == 'I' || data[i+2] == 'O') {
 				i += 3
 				continue
+			}
+			// Legacy X10/normal mouse report: ESC [ M <cb> <cx> <cy>
+			if i+5 < len(data) && data[i+2] == 'M' {
+				cb := int(data[i+3]) - 32
+				if cb >= 0 && (cb&32 != 0 || cb&3 == 3) {
+					// Motion (bit 5) or button release (low bits == 3) is not keyboard input.
+					i += 6
+					continue
+				}
+				return true
 			}
 			// Scan CSI sequence: ESC [ <params 0x30-0x3f>* <intermediates 0x20-0x2f>* <final 0x40-0x7e>
 			j := i + 2
@@ -882,7 +1148,7 @@ func isHumanKeyboardInput(data []byte) bool {
 				return true
 			}
 			final := data[j]
-			if isTerminalCSIReply(params, inter, final) {
+			if isTerminalCSIReply(params, inter, final) || isNonInteractiveSGRMouse(params, inter, final) {
 				i = j + 1
 				continue
 			}
@@ -911,6 +1177,27 @@ func isHumanKeyboardInput(data []byte) bool {
 		}
 	}
 	return false
+}
+
+// isNonInteractiveSGRMouse reports whether a CSI sequence is an SGR mouse
+// motion/hover event (\x1b[<Cb;Cx;CyM with Cb&32 != 0) or mouse release (\x1b[<...m).
+func isNonInteractiveSGRMouse(params, inter []byte, final byte) bool {
+	if len(inter) != 0 || len(params) < 2 || params[0] != '<' {
+		return false
+	}
+	if final == 'm' {
+		return true
+	}
+	if final != 'M' {
+		return false
+	}
+	rest := string(params[1:])
+	cbStr, _, ok := strings.Cut(rest, ";")
+	if !ok {
+		return false
+	}
+	cb, err := strconv.Atoi(cbStr)
+	return err == nil && cb >= 0 && (cb&32) != 0
 }
 
 func isTerminalCSIReply(params, inter []byte, final byte) bool {
@@ -1150,9 +1437,9 @@ func (s *Session) SendFocusEvent(focused bool) {
 		return
 	}
 	if focused {
-		_, _ = s.ptmx.Write([]byte("\x1b[I"))
+		_, _ = s.writePTY([]byte("\x1b[I"), focusEventWriteCap)
 	} else {
-		_, _ = s.ptmx.Write([]byte("\x1b[O"))
+		_, _ = s.writePTY([]byte("\x1b[O"), focusEventWriteCap)
 	}
 }
 
@@ -1332,8 +1619,26 @@ func (s *Session) PreviewScrolled(rows, cols, scrollOffset int) (lines []string,
 }
 
 // Capture extracts the session's screen (and optionally scrollback) as plain or ANSI lines.
+// If the TUI is mid-frame inside synchronized output (?2026h), Capture briefly waits
+// (up to 50ms) for ?2026l so callers never observe a half-cleared torn screen.
 func (s *Session) Capture(req protocol.CaptureReq) (protocol.SessionInfo, []string, bool) {
 	s.mu.Lock()
+	if s.vt.SyncOutput && !s.exited {
+		if s.syncDoneCh == nil {
+			s.syncDoneCh = make(chan struct{})
+		}
+		waitCh := s.syncDoneCh
+		s.mu.Unlock()
+		timer := time.NewTimer(syncCaptureWaitCap)
+		select {
+		case <-waitCh:
+			timer.Stop()
+		case <-s.done:
+			timer.Stop()
+		case <-timer.C:
+		}
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
 	lines := s.vt.Capture(vt.CaptureOptions{
 		IncludeScrollback: req.IncludeScrollback,

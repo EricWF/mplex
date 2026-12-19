@@ -174,7 +174,7 @@ func detectTerminalAncestor(selfPID, ppid int, envMap map[string]string, lookup 
 			if isSystemStopProcess(norm) {
 				break
 			}
-			if isKnownTerminalEmulator(norm) {
+			if isKnownTerminalEmulator(norm) || (norm == "electron" && isElectronIDEEnv(envMap)) {
 				return cur, comm
 			}
 			if fallbackPID == 0 && norm != "" && !isShellOrWrapper(norm) {
@@ -261,9 +261,22 @@ func isShellOrWrapper(norm string) bool {
 		"mplex", "tmux", "screen", "zellij":
 		return true
 	}
-	// Handle tmux/screen process title variants like "tmux: server" or "tmux: client".
-	if strings.HasPrefix(norm, "tmux:") || strings.HasPrefix(norm, "itermserver") {
+	// Handle tmux/screen/iTerm/Electron-IDE helper process titles.
+	if strings.HasPrefix(norm, "tmux:") ||
+		strings.HasPrefix(norm, "itermserver") ||
+		strings.HasPrefix(norm, "code helper") ||
+		strings.HasPrefix(norm, "cursor helper") ||
+		strings.HasPrefix(norm, "windsurf helper") {
 		return true
 	}
 	return false
+}
+
+func isElectronIDEEnv(envMap map[string]string) bool {
+	tp := strings.ToLower(strings.TrimSpace(envMap["TERM_PROGRAM"]))
+	if tp == "vscode" || tp == "cursor" || tp == "windsurf" {
+		return true
+	}
+	bid := strings.ToLower(strings.TrimSpace(envMap["__CFBundleIdentifier"]))
+	return strings.Contains(bid, "vscode") || strings.Contains(bid, "cursor") || strings.Contains(bid, "windsurf")
 }

@@ -275,12 +275,14 @@ func TestMCPEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 sessions, got %d", len(sessions))
 	}
 
-	// 5. create_session
+	// 5. create_session (with explicit rows & cols)
 	workDir := t.TempDir()
 	createdRes := h.callTool("create_session", map[string]any{
 		"name": "worker",
 		"cwd":  workDir,
 		"cmd":  []string{"/bin/sh"},
+		"rows": 36,
+		"cols": 124,
 	})
 	if createdRes.IsError {
 		t.Fatalf("create_session error: %+v", createdRes)
@@ -289,15 +291,18 @@ func TestMCPEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(createdRes.Content[0].Text), &created); err != nil {
 		t.Fatalf("unmarshal created session: %v", err)
 	}
-	if created.Name != "worker" || created.ID == "" {
+	if created.Name != "worker" || created.ID == "" || created.Rows != 36 || created.Cols != 124 {
 		t.Fatalf("unexpected created session: %+v", created)
 	}
 
-	// 6. send_input (text + enter)
+	// 6. send_input (structured pre_keys + paste + text + enter_delay_ms + enter)
 	sendRes := h.callTool("send_input", map[string]any{
-		"target": "worker",
-		"text":   "i=1; while [ $i -le 30 ]; do echo MCP_LOG_$i; i=$((i+1)); done; echo MCP_READY:$MPLEX_SESSION",
-		"enter":  true,
+		"target":         "worker",
+		"pre_keys":       []string{"ctrl-u"},
+		"text":           "i=1; while [ $i -le 30 ]; do echo MCP_LOG_$i; i=$((i+1)); done; echo MCP_READY:$MPLEX_SESSION",
+		"paste":          true,
+		"enter":          true,
+		"enter_delay_ms": 0,
 	})
 	if sendRes.IsError {
 		t.Fatalf("send_input error: %+v", sendRes)

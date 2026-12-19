@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -808,6 +807,8 @@ func runNewCmd(eff effectiveConfig, nested bool, args []string) error {
 	fs.BoolVar(&windowTitle, "window-title", windowTitle, "tag outer terminal window title with [session] name")
 	detached := fs.Bool("d", false, "create session detached without attaching")
 	cwd := fs.String("c", "", "starting directory for the new session")
+	rowsFlag := fs.Int("rows", 0, "initial terminal height in rows for detached sessions (0 = auto/24)")
+	colsFlag := fs.Int("cols", 0, "initial terminal width in columns for detached sessions (0 = auto/80)")
 	jsonOut := fs.Bool("json", false, "create detached and output session metadata as JSON")
 
 	// Allow flags both before and after the session name (up to "--"), e.g.:
@@ -817,9 +818,14 @@ func runNewCmd(eff effectiveConfig, nested bool, args []string) error {
 		"key":    true,
 		"naming": true,
 		"c":      true,
+		"rows":   true,
+		"cols":   true,
 	})
 	if err := fs.Parse(parseArgs); err != nil {
 		return err
+	}
+	if *rowsFlag < 0 || *colsFlag < 0 || *rowsFlag > 65535 || *colsFlag > 65535 {
+		return fmt.Errorf("--rows and --cols must be between 0 and 65535")
 	}
 	eff.Key = keySpec
 	var err error
@@ -853,13 +859,20 @@ func runNewCmd(eff effectiveConfig, nested bool, args []string) error {
 		}
 		defer rc.Close()
 
+		sz := detectWinSize()
+		if *rowsFlag > 0 {
+			sz.Rows = uint16(*rowsFlag)
+		}
+		if *colsFlag > 0 {
+			sz.Cols = uint16(*colsFlag)
+		}
 		sess, err := rc.Create(protocol.CreateReq{
 			Name:       name,
 			Cwd:        startDir,
 			Shell:      os.Getenv("SHELL"),
 			Cmd:        cmdArgs,
 			Env:        os.Environ(),
-			Size:       detectWinSize(),
+			Size:       sz,
 			Scrollback: scrollback,
 			NamingMode: namingMode,
 		})
@@ -1551,29 +1564,117 @@ func (f *optionalUint64Flag) Set(s string) error {
 	return nil
 }
 
+type optionalDurationFlag struct {
+	set bool
+	val time.Duration
+}
+
+func (f *optionalDurationFlag) String() string {
+	if !f.set {
+		return ""
+	}
+	return f.val.String()
+}
+
+func (f *optionalDurationFlag) Set(s string) error {
+	d, err := time.ParseDuration(strings.TrimSpace(s))
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", s, err)
+	}
+	if d < 0 {
+		return fmt.Errorf("duration must be non-negative")
+	}
+	f.val = d
+	f.set = true
+	return nil
+}
+
+// reorderSendFlagsBeforeDash extracts only recognized `mplex send` flags (plus
+// unknown flags appearing *before* the target session) so hyphenated literal
+// arguments after the target session (e.g. `mplex send api ls -la --enter`)
+// pass through as text instead of causing flag parse errors.
+func reorderSendFlagsBeforeDash(args []string, boolFlags, valueFlags map[string]bool) (reordered []string, afterDash []string) {
+	before := args
+	for i, a := range args {
+		if a == "--" {
+			before = args[:i]
+			afterDash = args[i+1:]
+			break
+		}
+	}
+	var flags, pos []string
+	for i := 0; i < len(before); i++ {
+		a := before[i]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			name := strings.TrimLeft(a, "-")
+			hasEq := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+				hasEq = true
+			}
+			if boolFlags[name] {
+				flags = append(flags, a)
+				continue
+			}
+			if valueFlags[name] {
+				flags = append(flags, a)
+				if !hasEq && i+1 < len(before) {
+					i++
+					flags = append(flags, before[i])
+				}
+				continue
+			}
+			if len(pos) == 0 {
+				// Keep unknown leading flags before the target session so FlagSet reports them.
+				flags = append(flags, a)
+				continue
+			}
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...), afterDash
+}
+
 func runSendCmd(socketPath string, args []string) error {
 	fs := flag.NewFlagSet("mplex send", flag.ContinueOnError)
 	fs.StringVar(&socketPath, "socket", socketPath, "daemon Unix socket path")
-	enter := fs.Bool("enter", false, "append Enter (carriage return) after the input")
+	enter := fs.Bool("enter", false, "press Enter after the input (paced separately so TUIs do not treat it as a paste burst)")
+	paste := fs.Bool("paste", false, "wrap text in bracketed paste when the target session has bracketed paste (?2004h) enabled")
 	readStdin := fs.Bool("stdin", false, "read raw input bytes from stdin")
 	jsonOut := fs.Bool("json", false, "output send result as JSON")
+	var preKeys multiStringFlag
+	fs.Var(&preKeys, "pre-key", "special key to send before text (repeatable: esc, ctrl-u, ...)")
 	var keys multiStringFlag
-	fs.Var(&keys, "key", "special key to send (repeatable: enter, ctrl-c, ctrl-d, esc, tab, up, down, ...)")
+	fs.Var(&keys, "key", "special key to send after text (repeatable: enter, shift-enter, shift-tab, ctrl-c, esc, up, down, f1, ...)")
 	var ifGen optionalUint64Flag
 	fs.Var(&ifGen, "if-generation", "only write if the session's generation equals N (fails if it changed)")
+	var enterDelay optionalDurationFlag
+	fs.Var(&enterDelay, "enter-delay", "delay between text and trailing --enter (default 35ms; 0s disables pacing)")
 
-	parseArgs, afterDash := reorderFlagsBeforeDash(args, map[string]bool{
-		"socket":        true,
-		"key":           true,
-		"if-generation": true,
-	})
+	parseArgs, afterDash := reorderSendFlagsBeforeDash(args,
+		map[string]bool{
+			"enter": true,
+			"paste": true,
+			"stdin": true,
+			"json":  true,
+			"h":     true,
+			"help":  true,
+		},
+		map[string]bool{
+			"socket":        true,
+			"pre-key":       true,
+			"key":           true,
+			"if-generation": true,
+			"enter-delay":   true,
+		},
+	)
 	if err := fs.Parse(parseArgs); err != nil {
 		return err
 	}
 
 	rem := fs.Args()
 	if len(rem) == 0 {
-		return fmt.Errorf("usage: mplex send <session> [text...] [--enter] [--key <key>] [--stdin] [--if-generation N] [--json]")
+		return fmt.Errorf("usage: mplex send <session> [text...] [--pre-key <key>] [--key <key>] [--paste] [--enter] [--enter-delay <dur>] [--stdin] [--if-generation N] [--json]")
 	}
 	target := rem[0]
 	textParts := append([]string{}, rem[1:]...)
@@ -1581,29 +1682,53 @@ func runSendCmd(socketPath string, args []string) error {
 		textParts = append(textParts, afterDash...)
 	}
 
-	var payload bytes.Buffer
+	// Validate key names early before dialing the daemon.
+	for _, ks := range preKeys {
+		if _, err := client.ParseSendKey(ks); err != nil {
+			return err
+		}
+	}
+	for _, ks := range keys {
+		if _, err := client.ParseSendKey(ks); err != nil {
+			return err
+		}
+	}
+
+	var stdinData []byte
 	if *readStdin {
-		stdinData, err := io.ReadAll(os.Stdin)
+		var err error
+		stdinData, err = io.ReadAll(os.Stdin)
 		if err != nil {
 			return fmt.Errorf("read stdin: %w", err)
 		}
-		payload.Write(stdinData)
 	}
-	if len(textParts) > 0 {
-		payload.WriteString(strings.Join(textParts, " "))
+	text := strings.Join(textParts, " ")
+	if *paste && len(stdinData) > 0 && text == "" {
+		// Allow `echo ... | mplex send s --stdin --paste` to bracketed-paste stdin text.
+		text = string(stdinData)
+		stdinData = nil
 	}
-	for _, ks := range keys {
-		b, err := client.ParseSendKey(ks)
-		if err != nil {
-			return err
-		}
-		payload.Write(b)
+
+	if len(stdinData) == 0 && text == "" && len(preKeys) == 0 && len(keys) == 0 && !*enter {
+		return fmt.Errorf("nothing to send (provide text, --enter, --pre-key, --key, or --stdin)")
 	}
-	if *enter {
-		payload.WriteByte('\r')
+
+	req := protocol.SendReq{
+		Target:  target,
+		Data:    stdinData,
+		PreKeys: preKeys,
+		Text:    text,
+		Keys:    keys,
+		Enter:   *enter,
+		Paste:   *paste,
 	}
-	if payload.Len() == 0 {
-		return fmt.Errorf("nothing to send (provide text, --enter, --key, or --stdin)")
+	if enterDelay.set {
+		ms := int(enterDelay.val / time.Millisecond)
+		req.EnterDelayMs = &ms
+	}
+	if ifGen.set {
+		gen := ifGen.val
+		req.IfGeneration = &gen
 	}
 
 	rc, err := client.Dial(socketPath, nil)
@@ -1612,12 +1737,7 @@ func runSendCmd(socketPath string, args []string) error {
 	}
 	defer rc.Close()
 
-	var resp protocol.SendResp
-	if ifGen.set {
-		resp, err = rc.SendToSessionIfGeneration(target, payload.Bytes(), ifGen.val)
-	} else {
-		resp, err = rc.SendToSession(target, payload.Bytes())
-	}
+	resp, err := rc.SendInput(req)
 	if err != nil {
 		return err
 	}
@@ -2184,7 +2304,8 @@ func printUsage() {
 Usage:
   mplex [flags]                             Start/resume session (opens creation screen if another window is attached)
   mplex <name>                              Attach to session <name>, creating it if needed
-  mplex new [name] [-d] [-c dir] [--json]   Create a new session (optionally: -- <cmd...>)
+  mplex new [name] [-d] [-c dir] [--rows R] [--cols C] [--json]
+                                            Create a new session (optionally: -- <cmd...>)
   mplex attach [name] [--create] [--pick]   Attach to an existing session (switches outer window if inside mplex)
   mplex switch [name|-] [--client id] [--json] Open switcher, switch to <name>, or flip to previous (-)
   mplex last [--client id] [--json]            Flip back and forth to the previous session
@@ -2199,7 +2320,7 @@ Usage:
   mplex capture <name> [flags]              Read a session's screen/scrollback (--lines, --scrollback, --ansi, -f/--follow, --json)
   mplex follow <name> [flags]               Stream live read-only output from a session (--history, --lines)
   mplex wait <name> [flags]                 Wait for a session condition (--match, --idle, --exit, --scrollback, --timeout, --json)
-  mplex send <name> [text...] [flags]       Send input/keys to a session without attaching (--enter, --key, --stdin, --if-generation, --json)
+  mplex send <name> [text...] [flags]       Send input/keys without attaching (--pre-key, --key, --paste, --enter, --enter-delay, --stdin, --if-generation, --json)
   mplex mcp                                 Run built-in stdio MCP server (JSON-RPC 2.0) for LLM/agent integrations
   mplex rename <old> <new> [--json]         Rename a session
   mplex kill <name> | --all [--json]        Kill one or all sessions

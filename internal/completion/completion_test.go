@@ -38,7 +38,7 @@ func TestGenerateSupportedShells(t *testing.T) {
 
 func TestGenerateKeyFlagsPresent(t *testing.T) {
 	// Fish defines long flags with `-l <name>`, zsh/bash with `--<name>`.
-	flags := []string{"json", "socket", "key", "last-key", "split-v-key", "split-h-key", "unsplit-key", "pick", "scrollback", "lines", "enter", "if-generation", "all", "file", "with-scrollback", "force", "path", "init", "binary", "wide", "state", "clear-on-input"}
+	flags := []string{"json", "socket", "key", "last-key", "split-v-key", "split-h-key", "unsplit-key", "pick", "scrollback", "lines", "enter", "enter-delay", "paste", "pre-key", "rows", "cols", "if-generation", "all", "file", "with-scrollback", "force", "path", "init", "binary", "wide", "state", "clear-on-input"}
 	for _, shell := range SupportedShells {
 		out, err := Generate(shell)
 		if err != nil {

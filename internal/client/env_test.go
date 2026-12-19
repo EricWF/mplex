@@ -153,6 +153,31 @@ func TestDetectTerminalAncestor(t *testing.T) {
 			wantName: "code",
 		},
 		{
+			name:    "macOS VS Code through truncated Code Helper under Electron",
+			selfPID: 1200,
+			ppid:    1190,
+			procs: map[int]proc{
+				1190: {1180, "-zsh"},
+				1180: {1100, "Code Helper (Plu"},
+				1100: {1, "Electron"},
+			},
+			env:      map[string]string{"TERM_PROGRAM": "vscode", "__CFBundleIdentifier": "com.microsoft.VSCode"},
+			wantPID:  1100,
+			wantName: "Electron",
+		},
+		{
+			name:    "macOS Cursor through truncated Cursor Helper",
+			selfPID: 1300,
+			ppid:    1290,
+			procs: map[int]proc{
+				1290: {1280, "-zsh"},
+				1280: {1250, "Cursor Helper (P"},
+				1250: {1, "Cursor"},
+			},
+			wantPID:  1250,
+			wantName: "Cursor",
+		},
+		{
 			name:    "custom unknown terminal stops before Hyprland",
 			selfPID: 520,
 			ppid:    510,
