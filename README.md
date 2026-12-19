@@ -211,5 +211,3 @@ mplex completion bash > ~/.local/share/bash-completion/completions/mplex
 mplex save work --with-scrollback
 mplex restore work
 ```
-
-> **Homebrew tap (optional for maintainers):** [release.yml](.github/workflows/release.yml) includes an opt-in step (guarded on `HOMEBREW_TAP_TOKEN`) that uses `scripts/render-homebrew-formula.sh` to automatically update `Formula/mplex.rb` in `EricWF/homebrew-tap` on every release.
