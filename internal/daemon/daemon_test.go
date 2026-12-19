@@ -1893,8 +1893,9 @@ func TestCaptureWaitsForSyncOutputFrame(t *testing.T) {
 	defer cli.Close()
 
 	// Child disables echo, prints READY, waits for a trigger line, then opens synchronized output (?2026h),
-	// clears screen, pauses 20ms, and draws COMPLETE_SYNC_FRAME before closing (?2026l).
-	script := `stty -echo; printf 'SYNC_READY\n'; read line; printf '\033[?2026h\033[2J\033[HPARTIAL'; sleep 0.02; printf '\033[2J\033[HCOMPLETE_SYNC_FRAME\033[?2026l\n'; sleep 5`
+	// writes PARTIAL, waits for a second line via shell builtin `read` (avoiding external /bin/sleep
+	// exec latency on macOS runners), and draws COMPLETE_SYNC_FRAME before closing (?2026l).
+	script := `stty -echo; printf 'SYNC_READY\n'; read line; printf '\033[?2026h\033[2J\033[HPARTIAL'; read line; printf '\033[2J\033[HCOMPLETE_SYNC_FRAME\033[?2026l\n'; read line`
 	sess, err := cli.Create(protocol.CreateReq{
 		Name: "sync-tui",
 		Cmd:  []string{"/bin/sh", "-c", script},
@@ -1909,10 +1910,17 @@ func TestCaptureWaitsForSyncOutputFrame(t *testing.T) {
 		return err == nil && strings.Contains(c.Text, "SYNC_READY")
 	})
 
+	// Open a separate RPC client to complete the synced frame while Capture is blocked waiting on ?2026l.
+	triggerCli, err := client.Dial(sock, nil)
+	if err != nil {
+		t.Fatalf("dial trigger client: %v", err)
+	}
+	defer triggerCli.Close()
+
 	// Trigger the synchronized frame and wait via List (which does not block on ?2026h)
 	// until the daemon has ingested the ?2026h PARTIAL write, then call Capture and verify
 	// it waits for ?2026l instead of returning the torn PARTIAL frame.
-	sendResp, err := cli.SendToSession(sess.ID, []byte("go\n"))
+	sendResp, err := triggerCli.SendToSession(sess.ID, []byte("go\n"))
 	if err != nil {
 		t.Fatalf("trigger sync frame: %v", err)
 	}
@@ -1922,9 +1930,19 @@ func TestCaptureWaitsForSyncOutputFrame(t *testing.T) {
 		return err == nil && len(ls) == 1 && ls[0].Generation > genAfterSend
 	})
 
+	doneCh := make(chan error, 1)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_, err := triggerCli.SendToSession(sess.ID, []byte("finish\n"))
+		doneCh <- err
+	}()
+
 	capResp, err := cli.Capture(protocol.CaptureReq{Target: sess.ID})
 	if err != nil {
 		t.Fatalf("Capture during sync output: %v", err)
+	}
+	if sendErr := <-doneCh; sendErr != nil {
+		t.Fatalf("finish sync frame: %v", sendErr)
 	}
 	if !strings.Contains(capResp.Text, "COMPLETE_SYNC_FRAME") {
 		t.Fatalf("Capture returned torn frame instead of waiting for ?2026l:\n%s", capResp.Text)
