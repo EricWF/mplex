@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -30,8 +31,18 @@ func (s *syncOutBuf) String() string {
 	return s.buf.String()
 }
 
+func shortCompSock(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "mplex-comp-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "m.sock")
+}
+
 func TestDaemonSplitCompositorRenderingInputCopyAndUnsplit(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "mplex.sock")
+	sock := shortCompSock(t)
 	d := New(sock)
 	go func() { _ = d.Start() }()
 	defer d.Close()
@@ -186,7 +197,7 @@ func TestDaemonSplitCompositorRenderingInputCopyAndUnsplit(t *testing.T) {
 }
 
 func TestSplitCompositorRendersSessionStateInPaneHeaders(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "mplex.sock")
+	sock := shortCompSock(t)
 	d := New(sock)
 	go func() { _ = d.Start() }()
 	defer d.Close()
